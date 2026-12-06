@@ -66,6 +66,11 @@ impl Station {
         }
     }
 
+    pub fn uses_default_custom_name(&self) -> bool {
+        matches!(self.id, StationId::Custom(_))
+            && Url::parse(&self.url).is_ok_and(|url| url.host_str() == Some(self.name.as_str()))
+    }
+
     pub fn country(&self) -> &str {
         if !self.country_code.is_empty() {
             &self.country_code

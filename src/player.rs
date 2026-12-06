@@ -1,5 +1,6 @@
 use crate::config::MeterMode;
 use anyhow::{Context, Result, bail};
+use futures_util::StreamExt;
 use serde_json::{Value, json};
 use std::{process::Stdio, time::Duration};
 use tokio::{
@@ -37,6 +38,7 @@ pub enum PlayerEvent {
     Started,
     Paused(bool),
     Buffering(bool),
+    StationName(Option<String>),
     Metadata(String),
     AudioLevel(Option<AudioMeter>),
     Failed(String),
@@ -63,6 +65,7 @@ pub struct Player {
 impl Player {
     pub fn play(
         &mut self,
+        client: reqwest::Client,
         path: String,
         url: String,
         generation: u64,
@@ -76,7 +79,8 @@ impl Player {
         let (tx, rx) = mpsc::channel(32);
         self.commands = Some(tx);
         self.task = Some(tokio::spawn(async move {
-            if let Err(error) = session(&path, &url, options, rx, generation, events.clone()).await
+            if let Err(error) =
+                session(client, &path, &url, options, rx, generation, events.clone()).await
             {
                 let _ = events
                     .send((generation, PlayerEvent::Failed(format!("{error:#}"))))
@@ -196,6 +200,7 @@ impl Session {
 }
 
 async fn session(
+    client: reqwest::Client,
     path: &str,
     url: &str,
     options: PlaybackOptions,
@@ -203,11 +208,17 @@ async fn session(
     generation: u64,
     events: mpsc::Sender<(u64, PlayerEvent)>,
 ) -> Result<()> {
-    crate::playlist::stream_url(url)?;
+    let stream_url = crate::playlist::stream_url(url)?;
     let mut session = Session::open(path, options.meter == Some(MeterMode::Bands)).await?;
-    for (i, property) in ["pause", "paused-for-cache", "metadata", "media-title"]
-        .iter()
-        .enumerate()
+    for (i, property) in [
+        "pause",
+        "paused-for-cache",
+        "metadata",
+        "media-title",
+        "file-format",
+    ]
+    .iter()
+    .enumerate()
     {
         session
             .command(json!(["observe_property", i + 1, property]))
@@ -229,6 +240,10 @@ async fn session(
         None
     };
     session.command(json!(["loadfile", url, "replace"])).await?;
+    let mut metadata = PlaybackMetadata::default();
+    let mut station_name = None;
+    let hls_updates = crate::hls::metadata(client, stream_url);
+    tokio::pin!(hls_updates);
     let mut started = false;
     let mut paused = false;
     let mut buffering = false;
@@ -280,7 +295,7 @@ async fn session(
                         let reason = value["reason"].as_str().unwrap_or("unknown");
                         bail!("Stream ended ({reason}): {}", value["file_error"].as_str().unwrap_or("press Enter to retry"));
                     }
-                    Some("property-change") => property_event(&value),
+                    Some("property-change") => metadata.property_event(&value),
                     _ => None,
                 };
                 if let Some(event) = event {
@@ -293,6 +308,16 @@ async fn session(
                         latest_bands = None;
                     }
                     let _ = events.send((generation, event)).await;
+                }
+            }
+            update = hls_updates.next(), if started && metadata.is_hls => {
+                // A failed metadata fetch shouldn't interrupt audio or erase the last metadata.
+                if let Some(Ok(update)) = update {
+                    metadata.hls_track = update.track;
+                    if station_name != update.station_name {
+                        station_name = update.station_name;
+                        let _ = events.send((generation, PlayerEvent::StationName(station_name.clone()))).await;
+                    }
                 }
             }
             // Drain the analyzer pipe even while paused/connecting, so it can't block mpv.
@@ -327,6 +352,9 @@ async fn session(
                 if !started && tokio::time::Instant::now() >= deadline { bail!("Stream did not start within 30 seconds"); }
                 if let Some(status) = session.child.try_wait()? { bail!("mpv exited: {status}"); }
             }
+        }
+        if started && let Some(event) = metadata.changed() {
+            let _ = events.send((generation, event)).await;
         }
     }
 }
@@ -372,24 +400,57 @@ impl BandFrame {
     }
 }
 
-fn property_event(value: &Value) -> Option<PlayerEvent> {
-    match value["name"].as_str()? {
-        "pause" => value["data"].as_bool().map(PlayerEvent::Paused),
-        "paused-for-cache" => value["data"].as_bool().map(PlayerEvent::Buffering),
-        "media-title" => value["data"]
-            .as_str()
-            .map(|s| PlayerEvent::Metadata(crate::model::clean(s))),
-        "metadata" => {
-            let data = value["data"].as_object()?;
-            let text = data
-                .get("icy-title")
-                .or_else(|| data.get("title"))
-                .or_else(|| data.get("TITLE"))
-                .and_then(Value::as_str)?;
-            Some(PlayerEvent::Metadata(crate::model::clean(text)))
+#[derive(Default)]
+struct PlaybackMetadata {
+    is_hls: bool,
+    media_title: Option<String>,
+    tag_title: Option<String>,
+    hls_track: Option<String>,
+    displayed: String,
+}
+
+impl PlaybackMetadata {
+    fn property_event(&mut self, value: &Value) -> Option<PlayerEvent> {
+        let data = &value["data"];
+        match value["name"].as_str()? {
+            "pause" => return data.as_bool().map(PlayerEvent::Paused),
+            "paused-for-cache" => return data.as_bool().map(PlayerEvent::Buffering),
+            "file-format" => self.is_hls = data.as_str() == Some("hls"),
+            "media-title" => self.media_title = clean_title(data),
+            "metadata" => {
+                self.tag_title = ["icy-title", "title", "TITLE"]
+                    .iter()
+                    .find_map(|key| clean_title(&data[*key]));
+            }
+            _ => {}
         }
-        _ => None,
+        None
     }
+
+    fn changed(&mut self) -> Option<PlayerEvent> {
+        let title = self
+            .hls_track
+            .as_deref()
+            .or(self.tag_title.as_deref())
+            // For HLS, mpv typically supplies the playlist filename as its media title.
+            .or(if self.is_hls {
+                None
+            } else {
+                self.media_title.as_deref()
+            })
+            .unwrap_or_default();
+        if title == self.displayed {
+            return None;
+        }
+        self.displayed = title.to_owned();
+        Some(PlayerEvent::Metadata(self.displayed.clone()))
+    }
+}
+
+fn clean_title(value: &Value) -> Option<String> {
+    let title = crate::model::clean(value.as_str()?);
+    let title = title.trim();
+    (!title.is_empty()).then(|| title.to_owned())
 }
 
 #[cfg(test)]
@@ -397,13 +458,39 @@ mod tests {
     use super::*;
     #[test]
     fn reads_metadata_and_pause_events() {
+        let mut metadata = PlaybackMetadata::default();
         assert!(matches!(
-            property_event(&json!({"name":"pause", "data":true})),
+            metadata.property_event(&json!({"name":"pause", "data":true})),
             Some(PlayerEvent::Paused(true))
         ));
+        metadata.property_event(&json!({"name":"metadata", "data":{"icy-title":"Artist — Track"}}));
+        metadata.property_event(&json!({"name":"media-title", "data":"Radio"}));
         assert!(
-            matches!(property_event(&json!({"name":"metadata", "data":{"icy-title":"Artist — Track"}})), Some(PlayerEvent::Metadata(s)) if s == "Artist — Track")
+            matches!(metadata.changed(), Some(PlayerEvent::Metadata(s)) if s == "Artist — Track")
         );
+        assert!(metadata.changed().is_none());
+    }
+
+    #[test]
+    fn hls_prefers_playlist_metadata_and_never_displays_the_filename() {
+        let mut metadata = PlaybackMetadata::default();
+        metadata.property_event(&json!({"name":"media-title", "data":"index.m3u8"}));
+        metadata.property_event(&json!({"name":"file-format", "data":"hls"}));
+        metadata.property_event(&json!({"name":"metadata", "data":{"variant_bitrate":"0"}}));
+        assert!(metadata.changed().is_none());
+
+        metadata.hls_track = Some("Artist — Track".into());
+        metadata.property_event(&json!({"name":"metadata", "data":{"title":"Embedded title"}}));
+        assert!(
+            matches!(metadata.changed(), Some(PlayerEvent::Metadata(s)) if s == "Artist — Track")
+        );
+
+        metadata.hls_track = None;
+        assert!(
+            matches!(metadata.changed(), Some(PlayerEvent::Metadata(s)) if s == "Embedded title")
+        );
+        metadata.property_event(&json!({"name":"metadata", "data":{}}));
+        assert!(matches!(metadata.changed(), Some(PlayerEvent::Metadata(s)) if s.is_empty()));
     }
     #[test]
     fn parses_rms_and_silence_and_ignores_unavailable_meter_metadata() {
@@ -440,6 +527,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(8);
         let mut player = Player::default();
         player.play(
+            reqwest::Client::new(),
             "/no/such/mpv".into(),
             "https://example.com/live".into(),
             7,

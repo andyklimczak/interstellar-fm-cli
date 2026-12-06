@@ -300,7 +300,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     let current = app
         .current
         .as_ref()
-        .map(|s| clean(&s.name))
+        .map(|s| clean(app.stream_station_name.as_deref().unwrap_or(&s.name)))
         .unwrap_or_else(|| "Select a station and press Enter".into());
     let metadata = if app.metadata.is_empty() {
         "LIVE"

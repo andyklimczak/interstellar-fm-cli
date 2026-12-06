@@ -1,5 +1,6 @@
 mod app;
 mod config;
+mod hls;
 mod input;
 mod model;
 mod player;
@@ -143,6 +144,7 @@ impl Engine {
                 app.playback = "STOPPED".into();
                 app.audio_level = None;
                 app.paused = false;
+                app.stream_station_name = None;
                 app.metadata.clear();
             }
             Effect::Pause => {
@@ -173,8 +175,10 @@ impl Engine {
             app.playback = "CONNECTING".into();
             app.audio_level = None;
             app.paused = false;
+            app.stream_station_name = None;
             app.metadata.clear();
             self.player.play(
+                self.client.clone(),
                 app.config.mpv_path.clone(),
                 station.url.clone(),
                 self.generation,
@@ -230,6 +234,15 @@ impl Engine {
                     if buffering {
                         app.audio_level = None;
                     }
+                }
+            }
+            PlayerEvent::StationName(name) => {
+                if app
+                    .current
+                    .as_ref()
+                    .is_some_and(Station::uses_default_custom_name)
+                {
+                    app.stream_station_name = name;
                 }
             }
             PlayerEvent::Metadata(text) => app.metadata = text,

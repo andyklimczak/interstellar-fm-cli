@@ -143,6 +143,33 @@ fn stop_invalidates_late_events_and_pending_reconnects() {
 }
 
 #[test]
+fn stream_station_names_only_replace_the_hostname_in_now_playing() {
+    let (mut engine, mut app, station) = fixture();
+    engine.player_event(
+        &mut app,
+        4,
+        PlayerEvent::StationName(Some("Andy DnB".into())),
+    );
+    assert!(
+        app.stream_station_name.is_none(),
+        "keep a user-supplied name"
+    );
+
+    let unnamed = Station::custom(playlist::stream_url(&station.url).unwrap(), "", None);
+    app.current = Some(unnamed);
+    engine.player_event(
+        &mut app,
+        4,
+        PlayerEvent::StationName(Some("Andy DnB".into())),
+    );
+    assert_eq!(app.stream_station_name.as_deref(), Some("Andy DnB"));
+    assert_eq!(app.current.as_ref().unwrap().name, "example.com");
+    engine.effect(&mut app, Effect::Stop);
+    engine.player_event(&mut app, 4, PlayerEvent::StationName(Some("Stale".into())));
+    assert!(app.stream_station_name.is_none());
+}
+
+#[test]
 fn removing_current_favorite_preserves_playback_and_history() {
     let (_engine, mut app, station) = fixture();
     app.library.add(station.clone());

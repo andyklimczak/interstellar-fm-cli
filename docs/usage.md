@@ -82,9 +82,15 @@ quitting stops playback. There is no background daemon or autoplay on launch.
 
 `p`/Space pauses/resumes, `s` stops and disconnects, and `m` toggles mute without losing
 the volume setting. Live-stream pause is not DVR: resume behavior depends on the stream
-and mpv. The player displays available ICY title metadata and buffering status, and
-attempts up to two bounded reconnects. Radio Browser stations get a best-effort URL
-refresh on failure; custom stations never use directory metadata/click APIs.
+and mpv. The player shows available ICY titles and reads track titles and artists
+from Kast’s `com.kast.nowplaying` tags in direct HLS media playlists, refreshing them
+while the station plays. If Kast also publishes `#EXT-X-KAST-STATION-NAME`, Now Playing
+shows that name instead of the hostname for an unnamed custom favorite. A name you
+enter when adding the favorite takes precedence. No separate Kast API is used.
+
+The player shows buffering status and attempts up to two bounded reconnects. Radio
+Browser stations get a best-effort URL refresh on failure; custom stations never use
+directory metadata/click APIs.
 
 Missing mpv does not prevent browsing/saving. Unusual streams may fail under the
 restricted protocol policy. Linux is the initial target; macOS is unverified and

@@ -57,13 +57,22 @@ def main():
             ffmpeg = shutil.which("ffmpeg")
             if not ffmpeg:
                 raise SystemExit("Install ffmpeg to use --codecs")
-            common = [ffmpeg, "-nostdin", "-loglevel", "error", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100", "-t", "8"]
+            common = [ffmpeg, "-nostdin", "-loglevel", "error", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100"]
             for ext, codec in [("mp3", "libmp3lame"), ("aac", "aac"), ("ogg", "libvorbis")]:
-                subprocess.run(common + ["-c:a", codec, str(root / f"test.{ext}")], check=True)
-            subprocess.run(common + ["-c:a", "aac", "-f", "hls", "-hls_time", "1", "-hls_list_size", "0", str(root / "test.m3u8")], check=True)
+                subprocess.run(common + ["-t", "8", "-c:a", codec, str(root / f"test.{ext}")], check=True)
+            subprocess.run(common + ["-t", "20", "-c:a", "aac", "-f", "hls", "-hls_time", "1", "-hls_list_size", "0", str(root / "test.m3u8")], check=True)
             for path in root.glob("test*"):
-                mime = "application/vnd.apple.mpegurl" if path.suffix == ".m3u8" else "application/octet-stream"
-                streams[f"/{path.name}"] = (mime, path.read_bytes())
+                streams[f"/{path.name}"] = ("application/octet-stream", path.read_bytes())
+            manifest = (root / "test.m3u8").read_bytes()
+
+            def set_hls_title(index, title):
+                tag = ('#EXT-X-KAST-STATION-NAME:SmokeKast\n'
+                       f'#EXT-X-DATERANGE:ID="np-{index}",CLASS="com.kast.nowplaying",'
+                       f'START-DATE="2026-01-01T00:00:{index:02}Z",X-TITLE="{title}",X-ARTIST="TestArtist"\n')
+                payload = manifest.replace(b"#EXTM3U\n", b"#EXTM3U\n" + tag.encode(), 1)
+                streams["/test.m3u8"] = ("application/vnd.apple.mpegurl", payload)
+
+            set_hls_title(0, "TrackAlpha")
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
@@ -198,6 +207,13 @@ def main():
                     wait_for(lambda: b"Choose favorites" in transcript, f"{ext} preview")
                     send("p")
                     wait_for(lambda: len(library().get("history", [])) == count, f"{ext} playback")
+                    if ext == "m3u8":
+                        # Ratatui can emit cursor movements between words or across unchanged cells.
+                        wait_for(lambda: b"SmokeKast" in transcript, "Kast station display name")
+                        wait_for(lambda: b"TestArtist" in transcript and b"TrackAlpha" in transcript, "Kast now-playing metadata")
+                        set_hls_title(5, "SecondTune")
+                        wait_for(lambda: b"SecondTune" in transcript, "Kast track change")
+                        print("PASS: Kast HLS station name, title/artist, and live metadata refresh")
                     print(f"PASS: {ext} playback through TUI and mpv")
             send("s")
             send("q")

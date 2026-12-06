@@ -25,21 +25,9 @@ pub async fn load(client: &reqwest::Client, source: &str, name: &str) -> Result<
         if !is_pls(&url) {
             return Ok(vec![Station::custom(url, name, None)]);
         }
-        let mut response = client.get(url).send().await?.error_for_status()?;
+        let response = client.get(url).send().await?.error_for_status()?;
         let base = response.url().clone();
-        if response
-            .content_length()
-            .is_some_and(|s| s > MAX_BYTES as u64)
-        {
-            bail!("Playlist exceeds 1 MiB");
-        }
-        let mut bytes = vec![];
-        while let Some(chunk) = response.chunk().await? {
-            if bytes.len() + chunk.len() > MAX_BYTES {
-                bail!("Playlist exceeds 1 MiB");
-            }
-            bytes.extend_from_slice(&chunk);
-        }
+        let bytes = read_body(response).await?;
         return parse(&String::from_utf8_lossy(&bytes), Some(&base), source, name);
     }
     if source.contains("://") {
@@ -74,6 +62,23 @@ pub async fn load(client: &reqwest::Client, source: &str, name: &str) -> Result<
         bail!("Playlist exceeds 1 MiB");
     }
     parse(&String::from_utf8_lossy(&bytes), None, source, name)
+}
+
+pub async fn read_body(mut response: reqwest::Response) -> Result<Vec<u8>> {
+    if response
+        .content_length()
+        .is_some_and(|s| s > MAX_BYTES as u64)
+    {
+        bail!("Playlist exceeds 1 MiB");
+    }
+    let mut bytes = vec![];
+    while let Some(chunk) = response.chunk().await? {
+        if chunk.len() > MAX_BYTES - bytes.len() {
+            bail!("Playlist exceeds 1 MiB");
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
 }
 
 pub fn parse(text: &str, base: Option<&Url>, source: &str, name: &str) -> Result<Vec<Station>> {
