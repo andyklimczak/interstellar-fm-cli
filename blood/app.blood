@@ -423,7 +423,7 @@ pub fn App.paste(mut a: App, text: str, now: u64) {
     }
 }
 
-pub fn App.frame(mut a: App, width: u64, height: u64) -> str needs { radio.platform.Native } {
+pub fn App.view(mut a: App, height: u64) -> radio.view.View needs { radio.platform.Native } {
     let stations = a.visible()
     let saved_ids: Vec<radio.model.StationId> = []
     for station in a.library.favorites { saved_ids.push(station.id.clone()) }
@@ -435,7 +435,7 @@ pub fn App.frame(mut a: App, width: u64, height: u64) -> str needs { radio.platf
     else if selected >= offset + capacity { offset = selected - capacity + 1 }
     a.offsets[section] = offset
     let help = if a.mode == "help" { a.keys.help() } else { [] }
-    let state = radio.view.View {
+    radio.view.View {
         section,
         tabs_focus: a.tabs_focus,
         sort: a.sort.label(),
@@ -468,7 +468,6 @@ pub fn App.frame(mut a: App, width: u64, height: u64) -> str needs { radio.platf
         checked: a.checked.clone(),
         import_cursor: a.import_cursor,
     }
-    radio.view.draw(state, width, height)
 }
 
 priv fn test_app() -> App fails { radio.input.KeyError } {

@@ -50,7 +50,8 @@ pub extern service Native {
     priv fn terminal_width() -> u64 = "radio_platform_terminal_width"
     priv fn terminal_height() -> u64 = "radio_platform_terminal_height"
     priv fn terminal_read(timeout_ms: i32, mut out: [u8]) -> u64 = "radio_platform_terminal_read"
-    priv fn terminal_write(text: [u8]) = "radio_platform_terminal_write"
+    priv fn terminal_write(data: [u8]) -> bool = "radio_platform_terminal_write"
+    priv fn terminal_resumed() -> bool = "radio_platform_terminal_resumed"
     priv fn terminal_interactive() -> bool = "radio_platform_terminal_interactive"
     priv fn terminal_lower(cp: u32) -> u32 = "radio_platform_terminal_lower"
     priv fn uuid(mut out: [u8]) -> bool = "radio_platform_uuid"
@@ -113,7 +114,8 @@ pub fn terminal_read(timeout_ms: i32) -> str needs { Native } {
     std.text.from_utf8_lossy(buf[0..n])
 }
 
-pub fn terminal_write(text: str) needs { Native } { Native.terminal_write(text) }
+pub fn terminal_resumed() -> bool needs { Native } { Native.terminal_resumed() }
+pub fn terminal_write(data: [u8]) -> bool needs { Native } { Native.terminal_write(data) }
 pub fn terminal_interactive() -> bool needs { Native } { Native.terminal_interactive() }
 pub fn terminal_lower(cp: u32) -> u32 needs { Native } { Native.terminal_lower(cp) }
 

@@ -295,11 +295,8 @@ priv fn Player.consume_ipc(mut player: Player, chunk: [u8], mut events: Vec<Even
     if pending.len() - offset > 1048576 {
         return "mpv IPC response exceeds 1 MiB"
     }
-    if offset == 0 {
-        player.ipc_buffer = pending
-    } else {
-        player.ipc_buffer.push_bytes(pending.view_range(offset, pending.len()))
-    }
+    pending.consume(offset)
+    player.ipc_buffer = pending
     ""
 }
 

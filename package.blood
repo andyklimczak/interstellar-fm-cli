@@ -3,7 +3,11 @@ Package {
     entry: "radio.main"
     src: "blood"
     toolchain: "0.0.19"
-    deps: [Dep { name: "toml", source: .Blood, caps: [] }]
+    deps: [
+        // v0.0.19 declares these for the package's host; we only call its pure grid and encoder.
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true },
+        Dep { name: "toml", source: .Blood, caps: [] },
+    ]
     ffi: Ffi {
         symbols: ["radio_platform_*"]
         common: Link {

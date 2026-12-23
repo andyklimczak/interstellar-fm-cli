@@ -1,10 +1,10 @@
 name: Dependabot auto-merge
 
-# Trusted default-branch workflow, triggered only after the entire Rust CI run.
+# Trusted default-branch workflow, triggered only after Blood CI completes.
 # Never checks out a PR or runs dependency code with the PAT.
 on:
   workflow_run:
-    workflows: [Rust CI]
+    workflows: [Blood CI]
     types: [completed]
 
 permissions:
@@ -20,7 +20,7 @@ jobs:
       github.event.workflow_run.event == 'pull_request' &&
       github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.head_repository.full_name == github.repository &&
-      startsWith(github.event.workflow_run.head_branch, 'dependabot/')
+      startsWith(github.event.workflow_run.head_branch, 'dependabot/github_actions/')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

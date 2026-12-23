@@ -2,12 +2,10 @@
 
 ## Dependabot on `master`
 
-The Dependabot policy and auto-merge below apply to the Rust default branch, not to
-`blood-port`.
-
-[`.github/dependabot.yml`](../.github/dependabot.yml) checks Cargo dependencies and
-GitHub Actions every Monday at 09:00 UTC, targeting `master`. Minor/patch updates
-are grouped per ecosystem; major updates remain separate PRs for manual review.
+[`.github/dependabot.yml`](../.github/dependabot.yml) checks GitHub Actions versions
+every Monday at 09:00 UTC, targeting `master`. Minor/patch updates are grouped;
+major updates remain separate PRs for manual review. Update Blood and its
+[`package.lock`](../package.lock) manually.
 
 ## Automatic merging
 
@@ -29,7 +27,7 @@ and merge Dependabot PRs; rotate the token before it expires. Store it as an
 trusted `workflow_run` workflow does not require duplicating it in Dependabot secrets.
 
 The [auto-merge workflow](../.github/workflows/dependabot-automerge.yml) runs after
-**Rust CI** succeeds. It only approves and squash-merges open, non-draft,
+**Blood CI** succeeds. It only approves and squash-merges open, non-draft,
 same-repository Dependabot PRs targeting the default branch. It checks the signed
 Dependabot commit metadata and permits **minor/patch updates only**, including groups
 where every dependency qualifies. Missing/unknown metadata and major updates are
@@ -52,7 +50,8 @@ to `master` are expected: only successful Dependabot PR CI runs qualify.
 
 ## Blood CI
 
-[`.github/workflows/ci.yml`](../.github/workflows/ci.yml) uses the pinned Blood
-compiler and package lockfile. It runs the unit tests, `blood check`, `blood lint`,
-a native build, and local MP3/AAC/Ogg/HLS plus loudness-meter smoke tests. It does not
-make public Radio Browser requests or update screenshots.
+[`.github/workflows/ci.yml`](../.github/workflows/ci.yml) runs on pushes to `master`
+and on pull requests targeting it. It uses the pinned Blood compiler and package
+lockfile to run `blood test`, `blood check`, `blood lint blood/*.blood`, a native
+build, and local MP3/AAC/Ogg/HLS plus loudness-meter smoke tests. It does not make
+public Radio Browser requests or update screenshots.

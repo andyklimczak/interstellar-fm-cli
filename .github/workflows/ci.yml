@@ -2,9 +2,9 @@ name: Blood CI
 
 on:
   push:
-    branches: [blood-port]
+    branches: [master]
   pull_request:
-    branches: [blood-port]
+    branches: [master]
   workflow_dispatch:
 
 permissions:
@@ -16,7 +16,7 @@ concurrency:
 
 jobs:
   test:
-    name: Build and test the Blood port
+    name: Build and test Interstellar FM CLI
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -33,7 +33,7 @@ jobs:
       - run: blood pkg fetch
       - run: blood test
       - run: blood check
-      - run: blood lint
+      - run: blood lint blood/*.blood
       - run: blood build -o target/interstellarfm-cli
       - run: python3 scripts/smoke-test.py --codecs
       - run: python3 scripts/smoke-test.py --meter-mode loudness

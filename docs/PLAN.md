@@ -2,13 +2,13 @@
 
 ## Implementation status
 
-This branch ports the application to Blood (`blood/`); the original Rust implementation is on `master`. See `README.md` for build instructions and current controls. The following roadmap describes the original Rust design. The port retains the station library format, keyboard controls, Radio Browser discovery/search, and mpv JSON IPC. `native/platform.c` supplies POSIX and libcurl bindings.
+The application is implemented in Blood (`blood/`). See the [README](../README.md) for build instructions and current controls, and the [usage guide](usage.md) for supported behavior. This document describes the design and roadmap; not every hardening item is complete.
 
-Two intentional changes from the architecture below: favorites/history/settings use one atomic `library.json` snapshot instead of split storage files, and each station change starts a fresh owned mpv session instead of reusing a long-lived child. These simplify consistent persistence and stale playback-event isolation. Persistent discovery/popular caches, richer text-field editing, extensive codec/platform testing, and release packaging remain follow-ups. The sections below retain the original roadmap for reference, not a claim that every hardening item is complete.
+Favorites, history, volume, and mute use one atomic `library.json` snapshot. Each station change starts a fresh owned mpv session to isolate playback events. Persistent discovery/popular caches, richer text editing, additional platform testing, and release packaging remain follow-ups.
 
 ## Goal
 
-Build a keyboard-first Rust terminal radio player that feels like the terminal counterpart of `~/Dev/interstellar-fm`, with three primary sections: **Saved**, **History**, and **Search**. Keep playback visible and running while navigating between sections.
+Build a keyboard-first terminal radio player in Blood that feels like the terminal counterpart of Interstellar FM, with three primary sections: **Saved**, **History**, and **Search**. Keep playback visible and running while navigating between sections.
 
 Working package/binary name: `interstellarfm-cli`. Initial platform target: Linux; keep the architecture compatible with macOS. Windows support is not an MVP requirement because the proposed mpv transport uses Unix sockets.
 
@@ -150,21 +150,19 @@ Include this in the MVP, without requiring a Radio Browser listing or connection
 
 ## 2. Technical choices
 
-| Concern | Recommendation |
+| Concern | Implementation |
 | --- | --- |
-| TUI | `ratatui` + `crossterm` |
-| Async runtime and channels | `tokio` |
-| HTTP | `reqwest` with rustls, timeouts, and bounded retries |
-| Data/config serialization | `serde`, `serde_json`, `toml` |
-| Argument parsing | `clap` |
-| Standard user directories | `directories` or an equivalent XDG-aware crate |
-| Errors and file logging | `thiserror`, `anyhow`, `tracing`, `tracing-subscriber` |
+| TUI | Blood's `terminal` grid and diff encoder; POSIX terminal I/O |
+| Event handling | One application event loop polling input, HTTP jobs, and mpv IPC |
+| HTTP | libcurl through the native shim, with timeouts and bounded retries |
+| Data/config serialization | `std.json` and Blood's `toml` package |
+| Platform boundary | `radio.platform.Native` provides POSIX operations and libcurl |
 | Audio | External `mpv`, using JSON IPC over a private Unix socket |
-| Tests | Ratatui TestBackend, HTTP mocks, temporary directories, fake player/IPC server |
+| Tests | `blood test` for fixtures and local mocks; a PTY with real mpv for smoke tests |
 
-Use a single Rust package with modules initially, not a multi-crate workspace. Select current compatible dependency versions when scaffolding and commit `Cargo.lock`.
+`package.blood` pins the toolchain and `package.lock` records the dependencies.
 
-### Why mpv rather than a native Rust decoder?
+### Why mpv rather than an in-process decoder?
 
 Internet radio includes MP3, AAC, Ogg, HLS, redirects, playlists, and inconsistent stream servers. mpv provides mature support without making this project implement a streaming/decoding stack. SubTUI uses the same general approach, and mpv is already installed on this machine.
 
@@ -173,31 +171,24 @@ Tradeoff: the app requires the `mpv` executable at runtime. Detect a missing exe
 ## 3. Application architecture
 
 ```text
-src/
-  main.rs                  # CLI, startup, shutdown, terminal lifecycle
-  app.rs                   # App state, typed actions, state transitions
-  event.rs                 # Input, worker results, ticks, signals
-  input.rs                 # Context-aware keybindings and text input
-  model.rs                 # StationId/source, saved/history records, playback state
-  playlist.rs              # Bounded local/remote PLS parsing and URL validation
-  config.rs                # Defaults, TOML loading, validation
-  storage.rs               # Versioned persistence and atomic writes
-  radio_browser/
-    mod.rs                 # Client and endpoint operations
-    dto.rs                 # API response types and normalization
-    hosts.rs               # Discovery, caching, and failover
-  player/
-    mod.rs                 # Commands/events and backend boundary
-    mpv.rs                 # Child process, socket, JSON IPC
-  ui/
-    mod.rs                 # Responsive layout
-    navigation.rs
-    stations.rs
-    search.rs
-    player.rs
-    overlays.rs
-tests/
-  fixtures/
+blood/
+  main.blood               # CLI, event loop, terminal lifecycle
+  app.blood                # App state, actions, state transitions
+  input.blood              # Keybindings and text input
+  view.blood               # Responsive layout and diff rendering
+  model.blood              # Station identity and library records
+  directory.blood          # Radio Browser search, normalization, and failover
+  player.blood             # mpv child process, socket, and JSON IPC
+  hls.blood                # HLS now-playing metadata
+  playlist.blood           # Bounded local/remote PLS imports
+  config.blood             # Defaults, TOML loading, validation
+  storage.blood            # Versioned persistence and atomic writes
+  platform.blood           # Blood-to-native bindings
+  *_tests.blood            # Fixtures and tests (also co-located with modules)
+native/
+  platform.c               # POSIX and libcurl shim
+scripts/
+  smoke-test.py            # PTY and real mpv integration checks
 ```
 
 - One main event loop owns mutable application state. Rendering reads state and performs no I/O.
@@ -213,7 +204,7 @@ tests/
 
 ## 4. Radio Browser integration
 
-Implement the client natively in Rust, using the mobile app's API layer as the behavioral reference.
+The Blood client uses the mobile app's API layer as its behavioral reference.
 
 ### MVP endpoints
 
@@ -253,21 +244,18 @@ Country, language, and tag filters plus paginated discovery are a follow-up, not
 
 Keep persistence simple: versioned JSON is sufficient for a saved library and a bounded history. SQLite is unnecessary for the initial feature set.
 
-Proposed Linux paths:
+Linux paths:
 
 ```text
 $XDG_CONFIG_HOME/interstellarfm-cli/config.toml
 $XDG_DATA_HOME/interstellarfm-cli/library.json
-$XDG_STATE_HOME/interstellarfm-cli/state.json
-$XDG_STATE_HOME/interstellarfm-cli/logs/
-$XDG_CACHE_HOME/interstellarfm-cli/             # Discovery/popular cache
+$XDG_DATA_HOME/interstellarfm-cli/library.json.bak
 ```
 
-Use standard home-directory fallbacks when XDG variables are unset and platform-appropriate directories on macOS.
+The defaults when XDG variables are unset are `~/.config` and `~/.local/share`.
 
-- `library.json`: schema version, saved station snapshots, stable IDs/source types, saved timestamps, custom names, and optional playlist provenance. Custom stations do not need fabricated Radio Browser UUIDs.
-- `state.json`: schema version, recent station snapshots with the same stable IDs/source types and last-played timestamps, volume, mute preference, optional last selection.
-- `config.toml`: history limit, debounce, mpv path, API override, theme, keybindings, optional mouse support.
+- `library.json`: schema version, saved and recent station snapshots, stable source-aware IDs, last-played timestamps, volume, and mute. Custom stations have their own IDs.
+- `config.toml`: history limit, debounce, mpv path, API override, accent, audio meter, and keybindings.
 - Write via temporary file + atomic replacement and retain a recoverable backup; surface failures without crashing playback.
 - Validate loaded data, clamp volume, deduplicate station identities, and preserve a corrupt file rather than silently overwriting it.
 - Enforce a single running instance per state directory for MVP to avoid multi-process lost updates.
@@ -277,7 +265,7 @@ Use standard home-directory fallbacks when XDG variables are unset and platform-
 
 ### Milestone 1 — Runnable terminal shell
 
-- Initialize Cargo project, basic README, formatting/lint configuration, and CI.
+- Set up the Blood package, README, lint checks, and CI.
 - Implement app state/actions and the responsive layout using fixture stations.
 - Add section selection, list navigation, text-input mode, help, and reliable terminal cleanup.
 
@@ -327,8 +315,8 @@ Automate:
 - HTTP behavior: URL encoding, sort parameters, missing fields, normalization, failover, timeouts, rate limits, empty results.
 - Player behavior using a fake backend/IPC server: interleaved events/responses, load failure, station replacement, reconnect cancellation, child exit, and shutdown.
 - Persistence round trips, schema handling, corruption recovery, write failures, and instance locking.
-- Ratatui buffer snapshots at normal, narrow, and tiny sizes, including long/Unicode/control-character metadata and empty lists.
-- CI: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test`; keep live network/audio tests opt-in.
+- Terminal grid and diff checks at normal, narrow, and tiny sizes, including Unicode and control-character handling.
+- CI: `blood test`, `blood check`, application lint, a native build, and local mpv smoke tests. Public network and speaker tests remain opt-in.
 
 Manual release checks:
 

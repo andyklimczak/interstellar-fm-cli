@@ -123,8 +123,8 @@ uint64_t radio_platform_epoch_secs(void) {
 }
 
 static struct termios saved_terminal;
-static struct sigaction saved_int, saved_term;
-static volatile sig_atomic_t was_interrupted;
+static struct sigaction saved_int, saved_term, saved_cont;
+static volatile sig_atomic_t was_interrupted, was_resumed;
 static bool raw_terminal;
 static uint8_t terminal_tail[3];
 static size_t terminal_tail_size;
@@ -138,11 +138,23 @@ static void note_interrupt(int sig) {
     was_interrupted = 1;
 }
 
+static void note_resume(int sig) {
+    (void)sig;
+    was_resumed = 1;
+}
+
+bool radio_platform_terminal_resumed(void) {
+    if (!was_resumed) return false;
+    was_resumed = 0;
+    return true;
+}
+
 void radio_platform_terminal_leave(void) {
     if (!raw_terminal) return;
     while (tcsetattr(STDIN_FILENO, TCSANOW, &saved_terminal) == -1 && errno == EINTR) {}
     sigaction(SIGINT, &saved_int, NULL);
     sigaction(SIGTERM, &saved_term, NULL);
+    sigaction(SIGCONT, &saved_cont, NULL);
     raw_terminal = false;
     terminal_tail_size = 0;
 }
@@ -157,9 +169,16 @@ bool radio_platform_terminal_enter(void) {
     sigemptyset(&act.sa_mask);
     act.sa_handler = note_interrupt;
     was_interrupted = 0;
+    was_resumed = 0;
     if (sigaction(SIGINT, &act, &saved_int)) return false;
     if (sigaction(SIGTERM, &act, &saved_term)) {
         sigaction(SIGINT, &saved_int, NULL);
+        return false;
+    }
+    act.sa_handler = note_resume;
+    if (sigaction(SIGCONT, &act, &saved_cont)) {
+        sigaction(SIGINT, &saved_int, NULL);
+        sigaction(SIGTERM, &saved_term, NULL);
         return false;
     }
     struct termios raw = saved_terminal;
@@ -168,6 +187,7 @@ bool radio_platform_terminal_enter(void) {
     if (tcsetattr(STDIN_FILENO, TCSANOW, &raw)) {
         sigaction(SIGINT, &saved_int, NULL);
         sigaction(SIGTERM, &saved_term, NULL);
+        sigaction(SIGCONT, &saved_cont, NULL);
         return false;
     }
     raw_terminal = true;
@@ -213,8 +233,8 @@ uint64_t radio_platform_terminal_read(int32_t timeout_ms, uint8_t *out, size_t c
     return size - terminal_tail_size;
 }
 
-void radio_platform_terminal_write(const uint8_t *data, size_t size) {
-    write_no_sigpipe(STDOUT_FILENO, data, size);
+bool radio_platform_terminal_write(const uint8_t *data, size_t size) {
+    return write_no_sigpipe(STDOUT_FILENO, data, size);
 }
 
 static pthread_once_t locale_once = PTHREAD_ONCE_INIT;
@@ -673,7 +693,7 @@ typedef struct {
 static uint64_t retry_after_seconds(const char *value, size_t len) {
     while (len && (*value == ' ' || *value == '\t')) { value++; len--; }
     while (len && (value[len - 1] == ' ' || value[len - 1] == '\t')) len--;
-    if (len && *value == '+') { value++; len--; } /* Matches Rust's u64 parsing. */
+    if (len && *value == '+') { value++; len--; } /* Also accept an explicit plus sign. */
     if (!len) return DEFAULT_RETRY_AFTER;
     uint64_t seconds = 0;
     for (size_t i = 0; i < len; i++) {

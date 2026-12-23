@@ -34,17 +34,25 @@ pub struct View {
     pub import_cursor: u64 = 0
 }
 
-priv const GREEN: u64 = 32
-priv const YELLOW: u64 = 33
-priv const RED: u64 = 31
-priv const GRAY: u64 = 90
+priv const GREEN: terminal.Color = .Ansi(terminal.ANSI_GREEN)
+priv const YELLOW: terminal.Color = .Ansi(terminal.ANSI_YELLOW)
+priv const RED: terminal.Color = .Ansi(terminal.ANSI_RED)
+priv const GRAY: terminal.Color = .Ansi(terminal.ANSI_BRIGHT_BLACK)
 
-@derive(Copy, Eq)
+@derive(Copy)
 priv struct Style {
-    fg: u64 = 0
+    fg: terminal.Color = .Default
     selected: bool = false
     bold: bool = false
     underline: bool = false
+}
+
+priv fn Style.to_cell(s: Style) -> terminal.Style {
+    let attr = terminal.ATTR_NONE
+    if s.bold { attr = terminal.attr_with(attr, terminal.ATTR_BOLD) }
+    if s.underline { attr = terminal.attr_with(attr, terminal.ATTR_UNDERLINE) }
+    let bg = if s.selected { GRAY } else { terminal.Color.Default }
+    terminal.style_full(s.fg, bg, attr)
 }
 
 @derive(Copy)
@@ -55,34 +63,16 @@ priv struct Rect {
     h: u64
 }
 
-priv struct Cell {
-    text: str = ""
-    width: u64 = 1
-    style: Style = Style {}
-}
+priv struct Frame { grid: terminal.Grid }
 
-priv struct Frame {
-    width: u64
-    height: u64
-    cells: Vec<Cell>
-}
-
-priv fn Frame.new(width: u64, height: u64) -> Frame {
-    let cells: Vec<Cell> = Vec.with_capacity(width * height)
-    for _ in 0..width * height {
-        cells.push(Cell {})
-    }
-    Frame { width, height, cells }
-}
-
-priv fn accent_code(accent: str) -> u64 {
+priv fn accent_color(accent: str) -> terminal.Color {
     match accent {
-        "cyan" => 36,
+        "cyan" => .Ansi(terminal.ANSI_CYAN),
         "green" => GREEN,
-        "blue" => 34,
+        "blue" => .Ansi(terminal.ANSI_BLUE),
         "yellow" => YELLOW,
         "red" => RED,
-        _ => 35,
+        _ => .Ansi(terminal.ANSI_MAGENTA),
     }
 }
 
@@ -103,28 +93,10 @@ priv fn tail_start(text: str, capacity: u64) -> u64 {
     at
 }
 
-// The leading cell owns a wide glyph; zero-width cells reserve the rest of its columns.
 priv fn Frame.write(mut f: Frame, y: u64, x: u64, limit: u64, text: view str, style: Style) -> u64 {
-    let end = std.num.min(f.width, limit)
-    if y >= f.height || x >= end { return x }
-    let base = y * f.width
-    let col = x
-    let at: u64 = 0
-    while at < text.len() {
-        let next = std.text.next_grapheme(text, at)
-        let glyph = text[at..next]
-        let width = std.text.grapheme_width(glyph)
-        if width > end - col { break }
-        if width > 0 {
-            f.cells[base + col] = Cell { text: glyph.clone(), width, style }
-            for trail in 1..width {
-                f.cells[base + col + trail] = Cell { width: 0 }
-            }
-            col += width
-        }
-        at = next
-    }
-    col
+    let end = std.num.min(f.grid.cols, limit)
+    if y >= f.grid.rows || x >= end { return x }
+    terminal.put_str_clipped(mut f.grid, x, y, end - x, text, style.to_cell())
 }
 
 priv fn Frame.left(mut f: Frame, y: u64, x: u64, width: u64, text: view str, style: Style) {
@@ -139,59 +111,30 @@ priv fn Frame.right(mut f: Frame, y: u64, x: u64, width: u64, text: str, style: 
 }
 
 priv fn Frame.style_row(mut f: Frame, y: u64, x: u64, width: u64, style: Style) {
-    let base = y * f.width
-    for col in x..x + width {
-        f.cells[base + col].style = style
-    }
+    terminal.clear_rect(mut f.grid, terminal.rect(x, y, width, 1), style.to_cell())
 }
 
-priv fn Frame.clear_rect(mut f: Frame, area: Rect) {
-    for y in area.y..area.y + area.h {
-        let base = y * f.width
-        let left = area.x
-        let right = area.x + area.w
-        // A popup can bisect a background glyph. Clear the entire glyph in that case.
-        while left > 0 && f.cells[base + left].width == 0 {
-            left -= 1
-        }
-        while right < f.width && f.cells[base + right].width == 0 {
-            right += 1
-        }
-        for x in left..right {
-            f.cells[base + x] = Cell {}
-        }
-    }
-}
-
-priv fn Frame.panel(mut f: Frame, area: Rect, title: str, color: u64) -> Rect {
+priv fn Frame.panel(mut f: Frame, area: Rect, title: str, color: terminal.Color) -> Rect {
     if area.w < 2 || area.h < 2 {
         return Rect { x: area.x, y: area.y, w: 0, h: 0 }
     }
     let style = Style { fg: color }
-    let last_x = area.x + area.w - 1
-    let last_y = area.y + area.h - 1
     let inside = area.w - 2
-    let top_width = f.write(area.y, area.x + 1, last_x, title, style) - (area.x + 1)
-    f.left(area.y, area.x, 1, "┌", style)
-    f.left(area.y, area.x + 1 + top_width, inside - top_width, std.text.repeat("─", inside - top_width), style)
-    f.left(area.y, last_x, 1, "┐", style)
-    f.left(last_y, area.x, area.w, "└${std.text.repeat("─", inside)}┘", style)
-    for y in area.y + 1..last_y {
-        f.left(y, area.x, 1, "│", style)
-        f.left(y, last_x, 1, "│", style)
-    }
+    terminal.draw_box(mut f.grid, terminal.rect(area.x, area.y, area.w, area.h), .Single, style.to_cell())
+    f.left(area.y, area.x + 1, inside, title, style)
     Rect { x: area.x + 1, y: area.y + 1, w: inside, h: area.h - 2 }
 }
 
-priv fn Frame.popup(mut f: Frame, width: u64, height: u64, title: str, color: u64) -> Rect {
-    let w = std.num.min(width, f.width - 2)
-    let h = std.num.min(height, f.height - 2)
-    let area = Rect { x: (f.width - w) / 2, y: (f.height - h) / 2, w, h }
-    f.clear_rect(area)
-    f.panel(area, title, color)
+priv fn Frame.popup(mut f: Frame, width: u64, height: u64, title: str, color: terminal.Color) -> Rect {
+    let w = std.num.min(width, f.grid.cols - 2)
+    let h = std.num.min(height, f.grid.rows - 2)
+    let x = (f.grid.cols - w) / 2
+    let y = (f.grid.rows - h) / 2
+    terminal.clear_rect(mut f.grid, terminal.rect(x, y, w, h), terminal.default_style())
+    f.panel(Rect { x, y, w, h }, title, color)
 }
 
-priv fn Frame.input(mut f: Frame, area: Rect, title: str, value: str, focused: bool, color: u64) {
+priv fn Frame.input(mut f: Frame, area: Rect, title: str, value: str, focused: bool, color: terminal.Color) {
     let inner = f.panel(area, title, if focused { color } else { GRAY })
     let text = radio.model.clean(value)
     let start = tail_start(text, minus(inner.w, 1))
@@ -303,8 +246,8 @@ priv fn section_label(section: u64) -> str {
     }
 }
 
-priv fn Frame.header(mut f: Frame, v: View, color: u64) {
-    let width = f.width
+priv fn Frame.header(mut f: Frame, v: View, color: terminal.Color) {
+    let width = f.grid.cols
     let accent = Style { fg: color }
     let heading = Style { fg: color, bold: true }
     let hint = "${radio.model.clean(v.help_hint)} help "
@@ -373,7 +316,7 @@ priv fn visible_offset(selected: u64, offset: u64, rows: u64) -> u64 {
     std.num.min(selected, std.num.max(offset, minus(selected + 1, rows)))
 }
 
-priv fn Frame.table(mut f: Frame, area: Rect, v: View, color: u64) {
+priv fn Frame.table(mut f: Frame, area: Rect, v: View, color: terminal.Color) {
     let label = section_label(v.section)
     let query_chars: u64 = 0
     if v.section == 2 {
@@ -410,7 +353,7 @@ priv fn Frame.table(mut f: Frame, area: Rect, v: View, color: u64) {
         let save_mark = if saved { "*" } else { " " }
         let bitrate = if station.bitrate == 0 { "—" } else { "${station.bitrate} kbps" }
         let row: Vec<str> = ["$play_mark$save_mark", radio.model.clean(station.name), radio.model.clean(station.country_label()), bitrate, count(station.votes), count(station.clicks)]
-        let style = Style { fg: if playing { GREEN } else { 0 }, selected: i == selected, bold: i == selected }
+        let style = Style { fg: if playing { GREEN } else { .Default }, selected: i == selected, bold: i == selected }
         f.table_row(inner.y + 2 + i - offset, inner, cols, row, style)
     }
 }
@@ -442,7 +385,7 @@ priv fn Frame.player(mut f: Frame, area: Rect, v: View) {
     f.left(inner.y + 1, inner.x, inner.w, "$metadata · Volume ${v.volume}%$muted", Style {})
 }
 
-priv fn Frame.help_popup(mut f: Frame, v: View, color: u64) {
+priv fn Frame.help_popup(mut f: Frame, v: View, color: terminal.Color) {
     let area = f.popup(78, 34, " Controls · j/k scroll · Esc close ", color)
     let skip = v.help_scroll
     let row: u64 = 0
@@ -454,21 +397,21 @@ priv fn Frame.help_popup(mut f: Frame, v: View, color: u64) {
     f.wrap_line(area, "Import preview: Space select · a all · Enter save · p save/play", false, mut skip, mut row)
 }
 
-priv fn Frame.details_popup(mut f: Frame, s: radio.model.Station, color: u64) {
+priv fn Frame.details_popup(mut f: Frame, s: radio.model.Station, color: terminal.Color) {
     let area = f.popup(80, 17, " Station details · Esc close ", color)
     let source = if s.id.source == "custom" { "Custom stream" } else { "Radio Browser" }
     let playlist = s.playlist_source ?? "—"
-    // The Rust renderer cleans the assembled details before wrapping, removing its newlines.
+    // Sanitize the assembled details before wrapping; newlines are stripped.
     let details = "${s.name}\n$source\n\nCountry: ${s.country_label()}\nLanguage: ${s.language}\nVotes: ${exact_count(s.votes)} · Clicks: ${exact_count(s.clicks)}\nCodec: ${s.codec} · ${s.bitrate} kbps\nTags: ${s.tags}\nHomepage: ${s.homepage}\nStream: ${s.url}\nPlaylist: $playlist"
     f.paragraph(area, radio.model.clean(details), true)
 }
 
-priv fn Frame.confirm_popup(mut f: Frame, s: radio.model.Station, color: u64) {
+priv fn Frame.confirm_popup(mut f: Frame, s: radio.model.Station, color: terminal.Color) {
     let area = f.popup(65, 7, " Remove favorite ", color)
     f.paragraph(area, "Remove ${radio.model.clean(s.name)} from Saved?\nPlayback and History are unaffected.\n\ny / Enter remove · n / Esc cancel", true)
 }
 
-priv fn Frame.add_popup(mut f: Frame, v: View, color: u64) {
+priv fn Frame.add_popup(mut f: Frame, v: View, color: terminal.Color) {
     let area = f.popup(85, 12, " Add favorite ", color)
     f.input(Rect { x: area.x, y: area.y, w: area.w, h: 3 }, " Stream URL / .pls URL / local .pls path ", v.source, v.field == 0 && !v.busy, color)
     f.input(Rect { x: area.x, y: area.y + 3, w: area.w, h: 3 }, " Name (optional; single entry only) ", v.name, v.field == 1 && !v.busy, color)
@@ -476,7 +419,7 @@ priv fn Frame.add_popup(mut f: Frame, v: View, color: u64) {
     f.paragraph(Rect { x: area.x, y: area.y + 6, w: area.w, h: area.h - 6 }, hint, true)
 }
 
-priv fn Frame.import_popup(mut f: Frame, v: View, color: u64) {
+priv fn Frame.import_popup(mut f: Frame, v: View, color: terminal.Color) {
     let area = f.popup(90, 22, " Choose favorites to add ", color)
     let rows = area.h - 3
     let total = std.num.min(v.entries.len(), v.checked.len())
@@ -496,7 +439,7 @@ priv fn Frame.import_popup(mut f: Frame, v: View, color: u64) {
     f.paragraph(Rect { x: area.x, y: area.y + rows, w: area.w, h: 3 }, "Space select · a all/none · Enter save · Esc cancel\np save and play (one selected entry)\nDuplicates are skipped. Saving does not autoplay.", true)
 }
 
-priv fn Frame.overlay(mut f: Frame, v: View, color: u64) {
+priv fn Frame.overlay(mut f: Frame, v: View, color: terminal.Color) {
     match v.mode {
         "help" => f.help_popup(v, color),
         "details" => if v.modal_station is .Some(s) { f.details_popup(s, color) },
@@ -507,59 +450,14 @@ priv fn Frame.overlay(mut f: Frame, v: View, color: u64) {
     }
 }
 
-priv fn sgr(mut out: str, style: Style) {
-    out.push("\x1b[0")
-    if style.fg != 0 { out.push(";${style.fg}") }
-    if style.selected { out.push(";100") }
-    if style.bold { out.push(";1") }
-    if style.underline { out.push(";4") }
-    out.push("m")
-}
-
-// Erase only unused row tails, not the entire terminal. CUP breaks pending right-margin wrap.
-priv fn Frame.ansi(f: Frame) -> str {
-    let out = "\x1b[?2026h\x1b[0m"
-    let default_style = Style {}
-    let style = default_style
-    for y in 0..f.height {
-        let base = y * f.width
-        let end = f.width
-        while end > 0 {
-            let cell = f.cells[base + end - 1]
-            if cell.width == 0 || cell.style != default_style || (!cell.text.is_empty() && cell.text != " ") { break }
-            end -= 1
-        }
-        out.push("\x1b[${y + 1};1H")
-        for x in 0..end {
-            let cell = f.cells[base + x]
-            if cell.width == 0 { continue }
-            if cell.style != style {
-                style = cell.style
-                sgr(mut out, style)
-            }
-            out.push(if cell.text.is_empty() { " " } else { cell.text })
-        }
-        if end < f.width {
-            if style != default_style {
-                style = default_style
-                sgr(mut out, style)
-            }
-            out.push("\x1b[K")
-        }
-    }
-    out.push("\x1b[0m\x1b[H\x1b[?2026l")
-    out
-}
-
-/// Render a full ANSI frame. Terminal setup, cursor visibility, and output are caller-owned.
-pub fn draw(v: View, width: u64, height: u64) -> str {
-    if width == 0 || height == 0 { return "" }
-    let f = Frame.new(width, height)
+priv fn paint(mut f: Frame, v: View) {
+    let width = f.grid.cols
+    let height = f.grid.rows
     if width < 36 || height < 18 {
         f.paragraph(Rect { w: width, h: height }, "Interstellar FM\nResize terminal to at least 36 × 18", true)
-        return f.ansi()
+        return
     }
-    let color = accent_code(v.accent)
+    let color = accent_color(v.accent)
     f.header(v, color)
     let title = if v.section == 2 {
         let reverse = if v.reversed { " (reversed)" } else { "" }
@@ -579,5 +477,40 @@ pub fn draw(v: View, width: u64, height: u64) -> str {
         f.left(bottom, 0, width, radio.model.clean(v.message), style)
     }
     f.overlay(v, color)
-    f.ansi()
 }
+
+/// Retains the cell grid, encoder state, and output buffer between frames.
+pub struct Renderer {
+    priv frame: Frame
+    priv encoder: terminal.Encoder
+    priv out: std.bytes.Bytes
+}
+
+pub fn renderer() -> Renderer {
+    Renderer {
+        frame: Frame { grid: terminal.new_grid(0, 0) },
+        encoder: terminal.new_encoder(true),
+        out: std.bytes.Bytes.with_capacity(4096),
+    }
+}
+
+/// Repaint everything after something else has changed the terminal contents.
+pub fn Renderer.invalidate(mut r: Renderer) {
+    terminal.redraw(mut r.frame.grid, mut r.encoder)
+}
+
+/// Paints the next view and encodes only terminal changes. Read the result with `bytes()`.
+pub fn Renderer.render(mut r: Renderer, v: View, width: u64, height: u64) {
+    r.out.clear()
+    if width == 0 || height == 0 { return }
+    // Resize preserves overlapping cells but resets row tracking. Blank the old grid first.
+    terminal.clear(mut r.frame.grid)
+    if width != r.frame.grid.cols || height != r.frame.grid.rows {
+        terminal.resize(mut r.frame.grid, width, height)
+        terminal.encoder_forget(mut r.encoder)
+    }
+    paint(mut r.frame, v)
+    let _ = terminal.diff(mut r.frame.grid, mut r.encoder, mut r.out)
+}
+
+pub fn Renderer.bytes(r: Renderer) -> [u8] from { r } { r.out.view_of() }

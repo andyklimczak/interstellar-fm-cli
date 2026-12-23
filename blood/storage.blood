@@ -51,7 +51,7 @@ priv fn normalize_station(mut s: Station) -> bool {
     true
 }
 
-// Rust's UUID serializer writes lower-case hyphenated IDs, including when it reads a compact ID.
+// Persist custom IDs as lower-case hyphenated UUIDs, even when loaded in another format.
 priv fn canonical_uuid(value: str) -> str {
     let start: u64 = 0
     let end = value.len()

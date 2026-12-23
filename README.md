@@ -2,9 +2,9 @@
 
 *radio from the universe via the internet*
 
-A keyboard-first internet radio player for your terminal. Discover stations with
-[Radio Browser](https://www.radio-browser.info/), save favorites, revisit your
-listening history, or add a stream URL or `.pls` playlist directly.
+A keyboard-first internet radio player for your terminal, built with [Blood](https://github.com/anomalyco/blood).
+Discover stations with [Radio Browser](https://www.radio-browser.info/), save favorites,
+revisit your listening history, or add a stream URL or `.pls` playlist directly.
 
 ## Screenshots
 
@@ -30,14 +30,16 @@ Captured from the running app with public stations in an isolated demo library.
 
 ## Install and run
 
-This branch is the **Blood** port. It uses the same config and library files as the
-Rust version on `master`.
+On **Linux**, install [Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19)
+and make sure `blood` is on your `PATH`. Building also requires Clang 16+ and libcurl
+headers. To play audio, install [mpv](https://mpv.io/). On Debian/Ubuntu:
 
-Requires **Linux**, [Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19),
-Clang 16+, libcurl development headers, and [mpv](https://mpv.io/) on your `PATH`.
-On Debian/Ubuntu, the system packages are `clang libcurl4-openssl-dev mpv`.
+```bash
+sudo apt install clang libcurl4-openssl-dev mpv
+```
 
-Build from a checkout and copy the binary to a standard user-local location:
+From the repository root, build and install the native executable into `~/.local/bin`
+(no `sudo` required):
 
 ```bash
 blood pkg fetch
@@ -59,8 +61,9 @@ fish_add_path "$HOME/.local/bin"
 alias --save ifm interstellarfm-cli
 ```
 
-Launch with **`ifm`** or `interstellarfm-cli`. To run without installing,
-use `blood run` or `./target/interstellarfm-cli`.
+Launch with **`ifm`** or `interstellarfm-cli`. The installed binary needs the libcurl
+shared library and `mpv` on your `PATH`; it does not need Blood or Clang. To run from
+the checkout without installing, use `blood run` or `./target/interstellarfm-cli`.
 
 ## Controls
 

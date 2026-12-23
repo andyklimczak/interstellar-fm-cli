@@ -1,8 +1,8 @@
 namespace radio.model;
 
-test "Rust library schema loads legacy defaults and retains first seen IDs" {
+test "library schema loads legacy defaults and retains first seen IDs" {
     provide { std.sys.Host, radio.platform.Native } {
-        let dir = std.r#test.TempDir.with_prefix("radio-rust-library")?
+        let dir = std.r#test.TempDir.with_prefix("radio-legacy-library")?
         defer { std.r#test.TempDir.close(move dir)? }
         let path = dir.join("library.json")?
         let fixture = """

@@ -17,7 +17,7 @@ async function autoMerge({ github, context, core }) {
   const { owner, repo } = context.repo;
   const fullName = `${owner}/${repo}`;
   const eventRun = context.payload.workflow_run;
-  if (!eventRun) throw new Error("This workflow must run after Rust CI, not against PR code");
+  if (!eventRun) throw new Error("This workflow must run after Blood CI, not against PR code");
 
   // Re-read the run so an older successful event cannot bypass a failed rerun.
   const { data: run } = await github.rest.actions.getWorkflowRun({ owner, repo, run_id: eventRun.id });
@@ -25,7 +25,7 @@ async function autoMerge({ github, context, core }) {
       run.status !== "completed" || run.conclusion !== "success" ||
       run.head_repository?.full_name !== fullName || run.head_sha !== eventRun.head_sha ||
       run.run_attempt !== eventRun.run_attempt) {
-    core.info("Skipping: the current Rust CI run did not pass for this repository/attempt");
+    core.info("Skipping: the current Blood CI run did not pass for this repository/attempt");
     return;
   }
 
@@ -54,7 +54,7 @@ async function autoMerge({ github, context, core }) {
 
     await github.rest.pulls.createReview({
       owner, repo, pull_number: number, commit_id: pr.head.sha, event: "APPROVE",
-      body: "Automatically approved: verified Dependabot minor/patch update; Rust CI passed for this commit.",
+      body: "Automatically approved: verified Dependabot minor/patch update; Blood CI passed for this commit.",
     });
     // SHA matching prevents merging an update that arrived after the passing CI run.
     // Native GitHub auto-merge / branch protection is not required for this policy.
@@ -62,7 +62,7 @@ async function autoMerge({ github, context, core }) {
       owner, repo, pull_number: number, sha: pr.head.sha, merge_method: "squash",
     });
     if (!result.merged) throw new Error(`Could not merge #${number}: ${result.message}`);
-    core.info(`Squash-merged Dependabot PR #${number} after passing Rust CI`);
+    core.info(`Squash-merged Dependabot PR #${number} after passing Blood CI`);
   }
 }
 

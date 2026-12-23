@@ -229,7 +229,7 @@ def main():
                     send("p")
                     wait_for(lambda: len(library().get("history", [])) == count, f"{ext} playback")
                     if ext == "m3u8":
-                        # Ratatui can emit cursor movements between words or across unchanged cells.
+                        # Terminal diffs can split text across cursor movements.
                         wait_for(lambda: b"SmokeKast" in transcript, "Kast station display name")
                         wait_for(lambda: b"TestArtist" in transcript and b"TrackAlpha" in transcript, "Kast now-playing metadata")
                         set_hls_title(5, "SecondTune")
@@ -237,6 +237,9 @@ def main():
                         print("PASS: Kast HLS station name, title/artist, and live metadata refresh")
                     print(f"PASS: {ext} playback through TUI and mpv")
             send("s")
+            backup_path = library_path.with_suffix(".json.bak")
+            backup_before_quit = backup_path.read_bytes()
+            assert backup_before_quit != library_path.read_bytes(), "backup should contain the previous snapshot"
             send("q")
             deadline = time.monotonic() + 5
             while time.monotonic() < deadline:
@@ -247,6 +250,7 @@ def main():
                     break
                 pump(0.1)
             assert exited, "TUI did not exit"
+            assert backup_path.read_bytes() == backup_before_quit, "clean quit overwrote the previous snapshot"
             check = subprocess.run(check_cmd, capture_output=True, text=True, check=True, timeout=5)
             assert f"{6 if args.codecs else 2} favorites, {5 if args.codecs else 1} history entries" in check.stdout
             assert library()["volume"] == 75

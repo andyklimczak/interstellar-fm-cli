@@ -200,17 +200,21 @@ priv fn refresh_station(mut station: radio.model.Station, fresh: radio.model.Sta
     true
 }
 
-priv fn Engine.tick(mut e: Engine, mut a: App, now: u64) needs { radio.platform.Native } {
+priv fn Engine.tick(mut e: Engine, mut a: App, now: u64) -> bool needs { radio.platform.Native } {
+    let redraw = false
     if a.search_due != 0 && now >= a.search_due {
         a.search_due = 0
         e.search(mut a)
+        redraw = true
     }
     if e.retry_due != 0 && now >= e.retry_due {
         e.retry_due = 0
         e.start(mut a)
+        redraw = true
     }
     if std.mem.take(mut e.pending) is .Some(pending) {
         if pending.poll() {
+            redraw = true
             let result = try pending.finish()
             pending.cancel()
             match result {
@@ -220,6 +224,7 @@ priv fn Engine.tick(mut e: Engine, mut a: App, now: u64) needs { radio.platform.
         } else { e.pending = .Some(pending) }
     }
     let directory_events = e.directory.poll()
+    if !directory_events.is_empty() { redraw = true }
     for event in move directory_events {
         match event {
             .SearchResult(stations) => a.search_success(move stations),
@@ -235,12 +240,14 @@ priv fn Engine.tick(mut e: Engine, mut a: App, now: u64) needs { radio.platform.
         }
     }
     let player_events = e.player.poll()
+    if !player_events.is_empty() { redraw = true }
     for event in move player_events { e.play_event(mut a, move event) }
+    redraw
 }
 
 priv fn show_check(config: radio.config.Config, library: radio.model.Library, path: str, dir: str) -> u8 needs { radio.platform.Native, std.sys.Process, std.sys.Stdio } {
     let defaults = if radio.platform.path_exists(path) { "" } else { " (defaults)" }
-    radio.platform.terminal_write("Config: $path$defaults\nLibrary: $dir (${library.favorites.len()} favorites, ${library.history.len()} history entries)\n")
+    let _ = radio.platform.terminal_write("Config: $path$defaults\nLibrary: $dir (${library.favorites.len()} favorites, ${library.history.len()} history entries)\n")
     let cmd = std.sys.command(config.mpv_path)
     std.sys.arg(mut cmd, "--version")
     let output = std.sys.run_bytes(cmd, 65536) catch { std.sys.IoError { .. } => {
@@ -249,25 +256,51 @@ priv fn show_check(config: radio.config.Config, library: radio.model.Library, pa
     if !(output.status is .Code(0)) { return report("mpv --version failed") }
     let banner = std.text.from_utf8(output.stdout) ?? "mpv found"
     let end = banner.find("\n") ?? banner.len()
-    radio.platform.terminal_write("${banner[0..end]}\n")
+    let _ = radio.platform.terminal_write("${banner[0..end]}\n")
     0
 }
 
-priv fn run_tui(mut app: App, mut engine: Engine, dir: str) -> u8 needs { radio.platform.Native, std.sys.Stdio } {
-    if !radio.platform.terminal_interactive() { return report("Run interstellarfm-cli in an interactive terminal (or use --check)") }
-    if !radio.platform.terminal_enter() { return report("Cannot enter terminal raw mode") }
-    radio.platform.terminal_write("\x1b[?1049h\x1b[?2004h\x1b[?25l\x1b[2J")
+priv struct TerminalError { text: str }
+priv const ENTER_SCREEN: str = "\x1b[?1049h\x1b[?2004h\x1b[?25l\x1b[2J"
+
+priv fn write_frame(data: [u8]) needs { radio.platform.Native } fails { TerminalError } {
+    if data.len() != 0 && !radio.platform.terminal_write(data) {
+        fail TerminalError { text: "Cannot write to the terminal" }
+    }
+}
+
+/// Returns whether the library still needs to be saved after restoring the terminal.
+priv fn run_tui(mut app: App, mut engine: Engine, dir: str) -> bool needs { radio.platform.Native } fails { TerminalError } {
+    if !radio.platform.terminal_interactive() {
+        fail TerminalError { text: "Run interstellarfm-cli in an interactive terminal (or use --check)" }
+    }
+    if !radio.platform.terminal_enter() { fail TerminalError { text: "Cannot enter terminal raw mode" } }
     defer {
         engine.shutdown()
-        radio.platform.terminal_write("\x1b[0m\x1b[?2004l\x1b[?1049l\x1b[?25h")
+        let _ = radio.platform.terminal_write("\x1b[?2026l\x1b[0m\x1b[?2004l\x1b[?1049l\x1b[?25h")
         radio.platform.terminal_leave()
     }
+    write_frame(ENTER_SCREEN)?
     let decoder = radio.input.decoder()
-    let previous = ""
+    let display = radio.view.renderer()
+    let last_size = (0u64, 0u64)
+    let redraw = true
+    let save_failed = false
     while !radio.platform.interrupted() {
-        let frame = app.frame(radio.platform.terminal_width(), radio.platform.terminal_height())
-        if frame != previous { radio.platform.terminal_write(frame); previous = frame }
+        let size = (radio.platform.terminal_width(), radio.platform.terminal_height())
+        if radio.platform.terminal_resumed() {
+            write_frame(ENTER_SCREEN)?
+            display.invalidate()
+            redraw = true
+        }
+        if redraw || size != last_size {
+            let state = app.view(size.1)
+            display.render(state, size.0, size.1)
+            write_frame(display.bytes())?
+            last_size = size
+        }
         let input = decoder.feed(radio.platform.terminal_read(40))
+        redraw = !input.is_empty()
         let now = radio.platform.now_ms()
         let quit = for event in move input {
             match event {
@@ -279,15 +312,18 @@ priv fn run_tui(mut app: App, mut engine: Engine, dir: str) -> u8 needs { radio.
             }
         } else { false }
         if quit || radio.platform.interrupted() { break }
-        engine.tick(mut app, now)
+        if engine.tick(mut app, now) { redraw = true }
         if app.dirty {
             app.dirty = false
+            save_failed = false
             radio.model.save_library(dir, app.library) catch { radio.model.Error { text } => {
+                save_failed = true
+                redraw = true
                 app.message = "Could not save library: ${radio.model.clean(text)}"
             } }
         }
     }
-    0
+    app.dirty || save_failed
 }
 
 priv fn report(problem: str) -> u8 needs { std.sys.Stdio } {
@@ -300,8 +336,8 @@ priv fn run() -> u8 needs { radio.platform.Native, std.sys.Env, std.sys.Stdio, s
         std.sys.Stdio.eprintln("error: $text\n\nUsage: interstellarfm-cli [OPTIONS]\n\nFor more information, try '--help'.")
         return 2
     } }
-    if options.help { radio.platform.terminal_write("$HELP\n"); return 0 }
-    if options.version { radio.platform.terminal_write("interstellarfm-cli 0.1.0\n"); return 0 }
+    if options.help { let _ = radio.platform.terminal_write("$HELP\n"); return 0 }
+    if options.version { let _ = radio.platform.terminal_write("interstellarfm-cli 0.1.0\n"); return 0 }
     let config_path = if options.config is .Some(path) {
         if !radio.platform.regular_file(path) { return report("Configuration file not found: $path") }
         path
@@ -321,11 +357,12 @@ priv fn run() -> u8 needs { radio.platform.Native, std.sys.Env, std.sys.Stdio, s
     if options.check { return show_check(config, library, config_path, dir) }
     let engine = Engine { player: radio.player.new(), directory: radio.directory.new(config.api_base), offline: options.offline }
     let app = App.make(move config, move keys, move library)
-    let status = run_tui(mut app, mut engine, dir)
-    if status != 0 { return status }
-    radio.model.save_library(dir, app.library) catch { radio.model.Error { text } => {
-        return report("Library was not saved: $text")
-    } }
+    let unsaved = run_tui(mut app, mut engine, dir) catch { TerminalError { text } => { return report(text) } }
+    if unsaved {
+        radio.model.save_library(dir, app.library) catch { radio.model.Error { text } => {
+            return report("Library was not saved: $text")
+        } }
+    }
     0
 }
 

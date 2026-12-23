@@ -1,6 +1,6 @@
 namespace radio.config;
 
-test "TOML config supports Rust defaults, escaped values, and keybinding arrays" {
+test "TOML config loads defaults, escaped values, and keybinding arrays" {
     provide { std.sys.Host, radio.platform.Native } {
         let dir = std.r#test.TempDir.with_prefix("radio-config")?
         defer { std.r#test.TempDir.close(move dir)? }
