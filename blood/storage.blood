@@ -1,9 +1,9 @@
 namespace radio.model;
 
-pub fn load_library(dir: str, limit: u64) -> Library needs { radio.platform.Native } fails { Error } {
+pub fn load_library(dir: str, limit: u64) -> Library needs { std.sys.Fs } fails { Error } {
     let path = std.path.join(dir, "library.json")
-    if !radio.platform.path_exists(path) { return empty_library() }
-    let saved = radio.platform.read_file(path, std.u64.MAX)
+    if !radio.files.path_exists(path) { return empty_library() }
+    let saved = radio.files.read_file(path, std.u64.MAX)
     if saved.closed { fail Error { text: "Cannot read $path" } }
     let corrupt = "Corrupt $path — preserved; restore library.json.bak or move the corrupt file aside"
     let library = std.json.decode<Library>(saved.data) catch {
@@ -27,12 +27,12 @@ pub fn load_library(dir: str, limit: u64) -> Library needs { radio.platform.Nati
     library
 }
 
-pub fn save_library(dir: str, library: Library) needs { radio.platform.Native } fails { Error } {
+pub fn save_library(dir: str, library: Library) needs { std.sys.Fs } fails { Error } {
     let path = std.path.join(dir, "library.json")
     let text = std.json.format_pretty(std.json.encode(library)) catch {
         std.json.Bad { .. } => { fail Error { text: "Cannot encode $path" } },
     }
-    if !radio.platform.save_atomic(path, text) { fail Error { text: "Unable to replace library.json" } }
+    if !radio.files.save_atomic(path, text) { fail Error { text: "Unable to replace library.json" } }
 }
 
 priv fn keep_id(mut ids: Vec<StationId>, id: StationId) -> bool {

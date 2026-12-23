@@ -71,16 +71,16 @@ priv struct Engine {
     retry_due: u64 = 0
 }
 
-priv fn Engine.stop_retry(mut e: Engine) needs { radio.platform.Native } {
+priv fn Engine.stop_retry(mut e: Engine) needs { radio.http.Transport } {
     e.retry_due = 0
     e.directory.cancel_refresh()
 }
 
-priv fn Engine.stop_import(mut e: Engine) needs { radio.platform.Native } {
+priv fn Engine.stop_import(mut e: Engine) needs { radio.http.Transport } {
     if std.mem.take(mut e.pending) is .Some(pending) { pending.cancel() }
 }
 
-priv fn Engine.shutdown(mut e: Engine) needs { radio.platform.Native } {
+priv fn Engine.shutdown(mut e: Engine) needs { radio.http.Transport, std.sys.Process, std.os.Libc } {
     e.stop_import()
     e.directory.stop()
     e.player.stop()
@@ -92,7 +92,7 @@ priv fn clear_now_playing(mut a: App) {
     a.metadata = ""
 }
 
-priv fn Engine.disconnect(mut e: Engine, mut a: App, state: str) needs { radio.platform.Native } {
+priv fn Engine.disconnect(mut e: Engine, mut a: App, state: str) needs { radio.http.Transport, std.sys.Process, std.os.Libc } {
     e.stop_retry()
     e.player.stop()
     e.started = false
@@ -100,7 +100,7 @@ priv fn Engine.disconnect(mut e: Engine, mut a: App, state: str) needs { radio.p
     clear_now_playing(mut a)
 }
 
-priv fn Engine.start(mut e: Engine, mut a: App) needs { radio.platform.Native } {
+priv fn Engine.start(mut e: Engine, mut a: App) needs { radio.http.Transport, std.sys.Process, std.os.Libc } {
     e.started = false
     if a.current is .Some(station) {
         a.playback = "CONNECTING"
@@ -111,13 +111,13 @@ priv fn Engine.start(mut e: Engine, mut a: App) needs { radio.platform.Native } 
     }
 }
 
-priv fn Engine.restart(mut e: Engine, mut a: App) needs { radio.platform.Native } {
+priv fn Engine.restart(mut e: Engine, mut a: App) needs { radio.http.Transport, std.sys.Process, std.os.Libc } {
     e.stop_retry()
     e.retries = 0
     e.start(mut a)
 }
 
-priv fn Engine.failure(mut e: Engine, mut a: App, error: str) needs { radio.platform.Native } {
+priv fn Engine.failure(mut e: Engine, mut a: App, error: str) needs { radio.http.Transport } {
     a.meter = ""
     a.message = radio.model.clean(error)
     e.started = false
@@ -130,13 +130,13 @@ priv fn Engine.failure(mut e: Engine, mut a: App, error: str) needs { radio.plat
     } else { a.playback = "ERROR" }
 }
 
-priv fn Engine.search(mut e: Engine, mut a: App) needs { radio.platform.Native } {
+priv fn Engine.search(mut e: Engine, mut a: App) needs { radio.http.Transport } {
     if e.offline {
         a.search_error("Radio Browser is disabled (--offline). Press a to add a stream or local .pls.")
     } else { e.directory.search(a.query, a.sort, a.reversed) }
 }
 
-priv fn Engine.effect(mut e: Engine, mut a: App, move effect: Effect) -> bool needs { radio.platform.Native } {
+priv fn Engine.effect(mut e: Engine, mut a: App, move effect: Effect) -> bool needs { radio.http.Transport, std.sys.Process, std.os.Libc } {
     match effect {
         .None => (),
         .Quit => return true,
@@ -167,7 +167,7 @@ priv fn Engine.effect(mut e: Engine, mut a: App, move effect: Effect) -> bool ne
     false
 }
 
-priv fn Engine.play_event(mut e: Engine, mut a: App, move event: radio.player.Event) needs { radio.platform.Native } {
+priv fn Engine.play_event(mut e: Engine, mut a: App, move event: radio.player.Event) needs { radio.http.Transport, std.sys.Clock } {
     match event {
         .Started => {
             e.started = true
@@ -200,7 +200,8 @@ priv fn refresh_station(mut station: radio.model.Station, fresh: radio.model.Sta
     true
 }
 
-priv fn Engine.tick(mut e: Engine, mut a: App, now: u64) -> bool needs { radio.platform.Native } {
+priv fn Engine.tick(mut e: Engine, mut a: App, now: u64) -> bool
+    needs { radio.http.Transport, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Process, std.os.Libc } {
     let redraw = false
     if a.search_due != 0 && now >= a.search_due {
         a.search_due = 0
@@ -245,9 +246,10 @@ priv fn Engine.tick(mut e: Engine, mut a: App, now: u64) -> bool needs { radio.p
     redraw
 }
 
-priv fn show_check(config: radio.config.Config, library: radio.model.Library, path: str, dir: str) -> u8 needs { radio.platform.Native, std.sys.Process, std.sys.Stdio } {
-    let defaults = if radio.platform.path_exists(path) { "" } else { " (defaults)" }
-    let _ = radio.platform.terminal_write("Config: $path$defaults\nLibrary: $dir (${library.favorites.len()} favorites, ${library.history.len()} history entries)\n")
+priv fn show_check(config: radio.config.Config, library: radio.model.Library, path: str, dir: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let defaults = if radio.files.path_exists(path) { "" } else { " (defaults)" }
+    let status = print_line("Config: $path$defaults\nLibrary: $dir (${library.favorites.len()} favorites, ${library.history.len()} history entries)")
+    if status != 0 { return status }
     let cmd = std.sys.command(config.mpv_path)
     std.sys.arg(mut cmd, "--version")
     let output = std.sys.run_bytes(cmd, 65536) catch { std.sys.IoError { .. } => {
@@ -256,51 +258,77 @@ priv fn show_check(config: radio.config.Config, library: radio.model.Library, pa
     if !(output.status is .Code(0)) { return report("mpv --version failed") }
     let banner = std.text.from_utf8(output.stdout) ?? "mpv found"
     let end = banner.find("\n") ?? banner.len()
-    let _ = radio.platform.terminal_write("${banner[0..end]}\n")
-    0
+    print_line(banner[0..end])
 }
 
 priv struct TerminalError { text: str }
-priv const ENTER_SCREEN: str = "\x1b[?1049h\x1b[?2004h\x1b[?25l\x1b[2J"
 
-priv fn write_frame(data: [u8]) needs { radio.platform.Native } fails { TerminalError } {
-    if data.len() != 0 && !radio.platform.terminal_write(data) {
-        fail TerminalError { text: "Cannot write to the terminal" }
+/// Returns whether the library still needs to be saved after restoring the terminal.
+priv fn run_tui(mut app: App, mut engine: Engine, dir: str) -> bool
+    needs { radio.http.Transport, std.tasks.Tasks, terminal.HostSys, std.os.Libc, std.os.ExitCleanup,
+            std.sys.Signals, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Process }
+    fails { TerminalError } {
+    if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) {
+        fail TerminalError { text: "Run interstellarfm-cli in an interactive terminal (or use --check)" }
+    }
+    let signals = std.sys.Signals.open([.Int, .Term, .Hup]) catch { std.sys.IoError { .. } => {
+        fail TerminalError { text: "Cannot watch terminal exit signals" }
+    } }
+    defer {
+        signals.close() catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("Could not close the signal watcher") } }
+    }
+    let host = terminal.Host.open_options(terminal.HostOptions { mouse: false, kitty: false, probes: false })
+    defer { let _ = host.close() }
+    if !host.is_tty() {
+        fail TerminalError { text: "Cannot open an interactive terminal (use --check for diagnostics)" }
+    }
+    let foreground = std.perf.thread_id()
+    scope {
+        let first = fork { radio.http.worker(foreground) }
+        let second = fork { radio.http.worker(foreground) }
+        let third = fork { radio.http.worker(foreground) }
+        let fourth = fork { radio.http.worker(foreground) }
+        defer {
+            radio.http.stop_workers()
+            std.tasks.Task.join_ok<()>(move first)
+            std.tasks.Task.join_ok<()>(move second)
+            std.tasks.Task.join_ok<()>(move third)
+            std.tasks.Task.join_ok<()>(move fourth)
+        }
+        tui_loop(mut app, mut engine, dir, mut host, signals)?
     }
 }
 
-/// Returns whether the library still needs to be saved after restoring the terminal.
-priv fn run_tui(mut app: App, mut engine: Engine, dir: str) -> bool needs { radio.platform.Native } fails { TerminalError } {
-    if !radio.platform.terminal_interactive() {
-        fail TerminalError { text: "Run interstellarfm-cli in an interactive terminal (or use --check)" }
-    }
-    if !radio.platform.terminal_enter() { fail TerminalError { text: "Cannot enter terminal raw mode" } }
-    defer {
-        engine.shutdown()
-        let _ = radio.platform.terminal_write("\x1b[?2026l\x1b[0m\x1b[?2004l\x1b[?1049l\x1b[?25h")
-        radio.platform.terminal_leave()
-    }
-    write_frame(ENTER_SCREEN)?
+priv fn tui_loop(mut app: App, mut engine: Engine, dir: str, mut host: terminal.Host, signals: std.sys.SignalWatcher) -> bool
+    needs { radio.http.Transport, terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Signals,
+            std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Process }
+    fails { TerminalError } {
+    defer engine.shutdown()
     let decoder = radio.input.decoder()
     let display = radio.view.renderer()
     let last_size = (0u64, 0u64)
     let redraw = true
     let save_failed = false
-    while !radio.platform.interrupted() {
-        let size = (radio.platform.terminal_width(), radio.platform.terminal_height())
-        if radio.platform.terminal_resumed() {
-            write_frame(ENTER_SCREEN)?
-            display.invalidate()
-            redraw = true
-        }
+    let buf: [u8; 4096] = [0; 4096]
+    while (std.sys.Signals.try_recv(signals) catch { std.sys.IoError { .. } => .None }).is_none() {
+        let ws = host.size()
+        let size = (std.num.min(ws.ws_col.to_u32(), terminal.MAX_TERM_COLS).to_u64(),
+                    std.num.min(ws.ws_row.to_u32(), terminal.MAX_TERM_ROWS).to_u64())
         if redraw || size != last_size {
             let state = app.view(size.1)
             display.render(state, size.0, size.1)
-            write_frame(display.bytes())?
+            let bytes = display.bytes()
+            if bytes.len() != 0 && !host.write(bytes) {
+                fail TerminalError { text: "Cannot write to the terminal" }
+            }
             last_size = size
         }
-        let input = decoder.feed(radio.platform.terminal_read(40))
-        redraw = !input.is_empty()
+        let n = host.read(decoder.deadline(std.perf.now_ns() + 40_000_000), mut buf)
+        if n < 0 { break }
+        let report = host.last_read_was_report()
+        let input = decoder.feed(buf[0..n.to_u64()], std.perf.now_ns(), report)
+        if report { display.invalidate() }
+        redraw = report || !input.is_empty()
         let now = radio.platform.now_ms()
         let quit = for event in move input {
             match event {
@@ -311,7 +339,7 @@ priv fn run_tui(mut app: App, mut engine: Engine, dir: str) -> bool needs { radi
                 .Paste(text) => app.paste(text, now),
             }
         } else { false }
-        if quit || radio.platform.interrupted() { break }
+        if quit { break }
         if engine.tick(mut app, now) { redraw = true }
         if app.dirty {
             app.dirty = false
@@ -326,20 +354,27 @@ priv fn run_tui(mut app: App, mut engine: Engine, dir: str) -> bool needs { radi
     app.dirty || save_failed
 }
 
+priv fn print_line(text: view str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out("$text\n") catch { std.sys.IoError { .. } => return report("Cannot write to standard output") }
+    0
+}
+
 priv fn report(problem: str) -> u8 needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("Error: $problem")
     1
 }
 
-priv fn run() -> u8 needs { radio.platform.Native, std.sys.Env, std.sys.Stdio, std.sys.Process } {
+priv fn run() -> u8
+    needs { radio.http.Transport, std.tasks.Tasks, terminal.HostSys, std.os.Libc, std.os.ExitCleanup,
+            std.sys.Signals, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Process } {
     let options = parse_args(std.os.args()) catch { ArgError { text } => {
         std.sys.Stdio.eprintln("error: $text\n\nUsage: interstellarfm-cli [OPTIONS]\n\nFor more information, try '--help'.")
         return 2
     } }
-    if options.help { let _ = radio.platform.terminal_write("$HELP\n"); return 0 }
-    if options.version { let _ = radio.platform.terminal_write("interstellarfm-cli 0.1.0\n"); return 0 }
+    if options.help { return print_line(HELP) }
+    if options.version { return print_line("interstellarfm-cli 0.1.0") }
     let config_path = if options.config is .Some(path) {
-        if !radio.platform.regular_file(path) { return report("Configuration file not found: $path") }
+        if !radio.files.regular_file(path) { return report("Configuration file not found: $path") }
         path
     } else {
         let path = radio.config.user_dir("XDG_CONFIG_HOME", ".config") catch { radio.config.Error { text } => { return report(text) } }
@@ -349,13 +384,16 @@ priv fn run() -> u8 needs { radio.platform.Native, std.sys.Env, std.sys.Stdio, s
     let keys = radio.input.keymap(config.keybindings) catch { radio.input.KeyError { text } => { return report(text) } }
     let dir = if options.data_dir is .Some(path) { path }
               else { radio.config.user_dir("XDG_DATA_HOME", ".local/share") catch { radio.config.Error { text } => { return report(text) } } }
-    if !radio.platform.make_dir_all(dir) { return report("Cannot create $dir") }
-    let lock = radio.platform.lock(std.path.join(dir, "instance.lock"))
-    if lock < 0 { return report("Another Interstellar FM instance is using this data directory") }
-    defer radio.platform.close_fd(lock)
+    if !radio.files.make_dir_all(dir) { return report("Cannot create $dir") }
+    let lock = radio.files.lock(std.path.join(dir, "instance.lock")) catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => return report("Another Interstellar FM instance is using this data directory"),
+        std.sys.IoError { .. } => return report("Cannot lock $dir"),
+    }
+    defer std.os.close_quiet(move lock)
     let library = radio.model.load_library(dir, config.history_limit) catch { radio.model.Error { text } => { return report(text) } }
     if options.check { return show_check(config, library, config_path, dir) }
     let engine = Engine { player: radio.player.new(), directory: radio.directory.new(config.api_base), offline: options.offline }
+    defer { close_engine(move engine) }
     let app = App.make(move config, move keys, move library)
     let unsaved = run_tui(mut app, mut engine, dir) catch { TerminalError { text } => { return report(text) } }
     if unsaved {
@@ -366,8 +404,17 @@ priv fn run() -> u8 needs { radio.platform.Native, std.sys.Env, std.sys.Stdio, s
     0
 }
 
+priv fn close_engine(move engine: Engine) needs { radio.http.Transport, std.sys.Process, std.os.Libc } {
+    let Engine { player, .. } = move engine
+    player.close()
+}
+
 pub fn main() -> u8 {
-    provide { radio.platform.Native, std.sys.Host } { run() }
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+        provide { http.Client.Reactor(radio.http.client_config()) } {
+            provide { radio.http.Live } { run() }
+        }
+    }
 }
 
 test "command line accepts isolated paths and rejects duplicate flags" {

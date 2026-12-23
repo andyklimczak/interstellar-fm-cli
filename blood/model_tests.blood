@@ -1,14 +1,16 @@
 namespace radio.model;
 
 test "favorites and history stay independent and reuse custom IDs by URL" {
-    provide { radio.platform.Native } {
-        let original = custom("https://example.com/live", "", .None)
+    provide { std.sys.Host } {
+        let original = custom("https://example.com/live", "", .None)?
         let library = empty_library()
         assert original.uses_default_custom_name()
+        let id = std.Uuid.parse(original.id.id)?
+        assert id.version() == 4
         assert library.add(original.clone())
-        assert !library.add(custom("https://EXAMPLE.com:443/live#radio", "New", .None))
+        assert !library.add(custom("https://EXAMPLE.com:443/live#radio", "New", .None)?)
         library.record(original.clone(), 2)
-        library.record(custom("https://example.com/other", "Other", .None), 2)
+        library.record(custom("https://example.com/other", "Other", .None)?, 2)
         library.record(original.clone(), 2)
         assert library.history.len() == 2
         assert library.history[0].station.id == original.id
@@ -16,7 +18,7 @@ test "favorites and history stay independent and reuse custom IDs by URL" {
         library.remove(original.id)
         assert !library.is_saved(original)
         assert library.history.len() == 2
-        assert library.add(custom("https://example.com/live#again", "Renamed", .None))
+        assert library.add(custom("https://example.com/live#again", "Renamed", .None)?)
         assert library.is_saved(original)
         assert library.favorites[0].name == "Renamed"
         assert !same_url("https://example.com/live?key=1", "https://example.com/live?key=2")

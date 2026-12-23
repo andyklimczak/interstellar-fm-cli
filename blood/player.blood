@@ -4,6 +4,7 @@ namespace radio.player
 priv const BAND_FILTER: str = r"@meter:lavfi=[asplit=2[out][analysis];[analysis]aformat=sample_rates=24000:channel_layouts=mono,asetnsamples=n=3600:p=0,acrossover=split='200 2500'[bass][mids][treble];[bass][mids][treble]amerge=inputs=3,ametadata=mode=delete,astats=metadata=1:reset=1:measure_perchannel=RMS_level:measure_overall=none,ametadata=mode=print:file='pipe\:1':direct=1,anullsink]"
 priv const LOUDNESS_FILTER: str = "@meter:lavfi=[astats=metadata=1:reset=1:measure_perchannel=none:measure_overall=RMS_level]"
 priv const SOCKET_NAME: str = "mpv.sock"
+priv const STOP_GRACE_NS: u64 = 250_000_000
 
 pub enum Event {
     Started,
@@ -34,10 +35,10 @@ priv struct PlaybackMetadata {
 }
 
 pub struct Player {
-    priv pid: i32 = -1,
+    priv child: Option<std.sys.IoChild> = .None,
     priv dir: str = "",
-    priv ipc: i32 = -1,
-    priv band_output: i32 = -1,
+    priv ipc: Option<std.os.Fd> = .None,
+    priv band_output: bool = false,
     priv ipc_buffer: std.bytes.Bytes = std.bytes.Bytes.new(),
     priv band_buffer: str = "",
     priv url: str = "",
@@ -49,7 +50,7 @@ pub struct Player {
     priv deadline: u64 = 0,
     priv next_request: u64 = 0,
     priv metadata: PlaybackMetadata = PlaybackMetadata {},
-    priv hls_request: u64 = 0,
+    priv hls_request: Option<radio.http.Request> = .None,
     priv next_hls: u64 = 0,
     priv meter: Meter = .Off,
     priv meter_enabled: bool = false,
@@ -64,7 +65,7 @@ pub fn new() -> Player {
     Player {}
 }
 
-pub fn Player.start(mut player: Player, path: str, url: str, volume: u8, muted: bool, meter: str) -> str needs { radio.platform.Native } {
+pub fn Player.start(mut player: Player, path: str, url: str, volume: u8, muted: bool, meter: str) -> str needs { radio.http.Transport, std.sys.Process, std.os.Libc } {
     // Each playback owns a fresh mpv child, with no old IPC events or stream buffers.
     player.stop()
     let stream = radio.playlist.stream_url(url)
@@ -77,25 +78,32 @@ pub fn Player.start(mut player: Player, path: str, url: str, volume: u8, muted: 
         "loudness" => .Loudness,
         _ => return "Invalid audio meter mode",
     }
-    player.dir = radio.platform.temp_dir()
-    if player.dir.is_empty() {
-        return "Cannot create the mpv IPC directory"
-    }
+    // Keep the private (0700) directory under /tmp so the path fits Unix sockets on macOS too.
+    player.dir = radio.files.temp_dir() catch { std.os.Errno { .. } => return "Cannot create the mpv IPC directory" }
     let socket = std.path.join(player.dir, SOCKET_NAME)
-    let args: Vec<str> = [
+    let cmd = std.sys.command(path)
+    for arg in [
         "--no-config", "--load-scripts=no", "--ytdl=no", "--idle=yes", "--no-video",
         "--audio-display=no", "--input-terminal=no", "--terminal=no", "--load-unsafe-playlists=no",
         // Allow HLS segment requests without allowing non-network references.
         "--access-references=yes", "--demuxer-lavf-o=protocol_whitelist=[http,https,tcp,tls,crypto,httpproxy]",
         "--network-timeout=10", "--input-ipc-server=$socket",
-    ]
-    let child = radio.platform.spawn(path, args, player.meter == .Bands)
-    if child.pid < 0 {
+    ] {
+        std.sys.arg(mut cmd, arg)
+    }
+    let options = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: if player.meter == .Bands { .Capture } else { .Null },
+        stderr: .Null,
+        own_group: false,
+        reset_sigpipe: true,
+    }
+    let child = std.sys.spawn_io(cmd, options) catch { std.sys.IoError { .. } => {
         player.stop()
         return "Cannot start mpv. Install mpv or set mpv_path in config.toml"
-    }
-    player.pid = child.pid
-    player.band_output = child.output
+    } }
+    player.set_child(move child)
+    player.band_output = player.meter == .Bands
     player.url = stream
     player.volume = volume
     player.muted = muted
@@ -103,23 +111,42 @@ pub fn Player.start(mut player: Player, path: str, url: str, volume: u8, muted: 
     ""
 }
 
-pub fn Player.stop(mut player: Player) needs { radio.platform.Native } {
-    if player.hls_request != 0 {
-        radio.platform.http_close(player.hls_request)
+pub fn Player.stop(mut player: Player) needs { radio.http.Transport, std.sys.Process, std.os.Libc } {
+    let previous = std.mem.replace(mut player, new())
+    Player.close(move previous)
+}
+
+pub fn Player.close(move player: Player) needs { radio.http.Transport, std.sys.Process, std.os.Libc } {
+    let Player { child, ipc, dir, hls_request, .. } = move player
+    if hls_request is .Some(active) { active.cancel() }
+    match move ipc {
+        .Some(fd) => std.os.close_quiet(move fd),
+        .None => (),
     }
-    if player.ipc >= 0 {
-        radio.platform.close_fd(player.ipc)
+    match move child {
+        .Some(running) => stop_child(move running),
+        .None => (),
     }
-    if player.band_output >= 0 {
-        radio.platform.close_fd(player.band_output)
+    if !dir.is_empty() { let _ = radio.files.remove_temp(dir, SOCKET_NAME) }
+}
+
+priv fn Player.set_child(mut player: Player, move child: std.sys.IoChild) needs { std.sys.Process } {
+    let previous = std.mem.replace(mut player.child, Option.Some(move child))
+    match move previous {
+        .Some(running) => stop_child(move running),
+        .None => (),
     }
-    if player.pid >= 0 {
-        radio.platform.child_stop(player.pid)
+}
+
+priv fn stop_child(move child: std.sys.IoChild) needs { std.sys.Process } {
+    let owned = move child
+    let pid = owned.pid()
+    if pid != 0 && (try std.sys.Process.kill(pid.to_u64(), std.os.SIGTERM)).is_ok() {
+        // Any wait error still proceeds through `abort` so the child is reaped.
+        let _ = owned.wait_within(STOP_GRACE_NS) catch { std.sys.IoError { .. } => .None }
     }
-    if !player.dir.is_empty() {
-        radio.platform.remove_temp(player.dir, SOCKET_NAME)
-    }
-    player = new()
+    // This also closes the pipes after a graceful exit. A reaped child is not signalled again.
+    std.sys.IoChild.abort(move owned)
 }
 
 pub fn Player.set_volume(mut player: Player, volume: u8) {
@@ -132,35 +159,48 @@ pub fn Player.set_mute(mut player: Player, muted: bool) {
     player.controls_dirty = true
 }
 
-pub fn Player.poll(mut player: Player) -> Vec<Event> needs { radio.platform.Native } {
+pub fn Player.poll(mut player: Player) -> Vec<Event> needs { radio.http.Transport, std.sys.Process, std.os.Libc } {
     let events: Vec<Event> = []
-    if player.pid >= 0 {
-        let error = player.poll_active(mut events)
-        if !error.is_empty() {
-            player.stop()
-            events.push(.Failed(error))
-        }
+    let active = player.child.take()
+    match move active {
+        .Some(child) => {
+            let error = player.poll_active(mut child, mut events)
+            player.set_child(move child)
+            if !error.is_empty() {
+                player.stop()
+                events.push(.Failed(error))
+            }
+        },
+        .None => (),
     }
     events
 }
 
-priv fn Player.poll_active(mut player: Player, mut events: Vec<Event>) -> str needs { radio.platform.Native } {
+priv fn Player.poll_active(mut player: Player, mut child: std.sys.IoChild, mut events: Vec<Event>) -> str needs { radio.http.Transport, std.os.Libc } {
     let now = radio.platform.now_ms()
-    let status = radio.platform.child_status(player.pid)
-    if status != -1 {
-        player.pid = -1
-        if player.ipc < 0 {
-            return "mpv exited during startup: $status"
+    let status = child.try_wait() catch { std.sys.IoError { .. } => .Some(std.sys.Exit.Unknown) }
+    if status is .Some(exit) {
+        let code = match exit {
+            .Code(code) => code.to_u64(),
+            .Signal(number) => 128 + number.to_u64(),
+            .Unknown => 255,
         }
-        return "mpv exited: $status"
+        if player.ipc.is_none() {
+            return "mpv exited during startup: $code"
+        }
+        return "mpv exited: $code"
     }
-    if player.ipc < 0 {
-        player.ipc = radio.platform.connect_unix(std.path.join(player.dir, SOCKET_NAME))
-        if player.ipc < 0 {
+    if player.ipc.is_none() {
+        let fd = std.os.unix_connect_nonblocking(std.path.join(player.dir, SOCKET_NAME)) catch { std.os.Errno { .. } => {
             if now >= player.deadline {
                 return "mpv IPC socket did not become ready"
             }
             return ""
+        } }
+        let previous = std.mem.replace(mut player.ipc, Option.Some(move fd))
+        match move previous {
+            .Some(socket) => std.os.close_quiet(move socket),
+            .None => (),
         }
         if !player.configure() {
             return "Cannot write mpv IPC command"
@@ -177,7 +217,7 @@ priv fn Player.poll_active(mut player: Player, mut events: Vec<Event>) -> str ne
     if player.controls_dirty && !player.send_controls() {
         return "Cannot write mpv IPC command"
     }
-    player.read_bands(mut events)
+    player.read_bands(mut child, mut events)
     if player.started && player.metadata.is_hls {
         player.poll_hls(now, mut events)
     }
@@ -195,21 +235,18 @@ priv fn Player.poll_active(mut player: Player, mut events: Vec<Event>) -> str ne
     ""
 }
 
-priv fn Player.poll_hls(mut player: Player, now: u64, mut events: Vec<Event>) needs { radio.platform.Native } {
-    if player.hls_request == 0 {
+priv fn Player.poll_hls(mut player: Player, now: u64, mut events: Vec<Event>) needs { radio.http.Transport } {
+    let .Some(active) = player.hls_request else {
         if now >= player.next_hls {
             // Fetch only the station manifest, not its variants or segments.
-            player.hls_request = radio.platform.http_start(player.url, 1048576, 8000)
+            player.hls_request = radio.http.start(player.url, 1048576, 8000)
             player.next_hls = now + 5000
         }
         return
     }
-    if !radio.platform.http_ready(player.hls_request) {
-        return
-    }
-    let response = radio.platform.http_result(player.hls_request)
-    radio.platform.http_close(player.hls_request)
-    player.hls_request = 0
+    if !active.ready() { return }
+    let response = active.finish()
+    player.hls_request = .None
     player.next_hls = now + 5000
     if !response.error.is_empty() || response.status < 200 || response.status >= 300 {
         return
@@ -223,23 +260,22 @@ priv fn Player.poll_hls(mut player: Player, now: u64, mut events: Vec<Event>) ne
     player.metadata.publish_title(mut events)
 }
 
-priv fn Player.command(mut player: Player, command: str) -> u64 needs { radio.platform.Native } {
+priv fn Player.command(mut player: Player, command: str) -> u64 needs { std.os.Libc } {
+    let .Some(fd) = player.ipc else { return 0 }
     player.next_request += 1
     let id = player.next_request
-    if !radio.platform.write_fd(player.ipc, "{\"command\":$command,\"request_id\":$id}\n") {
-        return 0
-    }
+    std.os.send_all(fd, "{\"command\":$command,\"request_id\":$id}\n") catch { std.os.Errno { .. } => return 0 }
     id
 }
 
-priv fn Player.send_controls(mut player: Player) -> bool needs { radio.platform.Native } {
+priv fn Player.send_controls(mut player: Player) -> bool needs { std.os.Libc } {
     let volume = player.volume.to_u64()
     let mute = if player.muted { "true" } else { "false" }
     player.controls_dirty = false
     player.command("[\"set_property\",\"volume\",$volume]") != 0 && player.command("[\"set_property\",\"mute\",$mute]") != 0
 }
 
-priv fn Player.configure(mut player: Player) -> bool needs { radio.platform.Native } {
+priv fn Player.configure(mut player: Player) -> bool needs { std.os.Libc } {
     let properties = ["paused-for-cache", "metadata", "media-title", "file-format"]
     for i in 0..properties.len() {
         let property = properties[i]
@@ -261,17 +297,20 @@ priv fn Player.configure(mut player: Player) -> bool needs { radio.platform.Nati
     player.command("[\"loadfile\",$url,\"replace\"]") != 0
 }
 
-priv fn Player.read_ipc(mut player: Player, mut events: Vec<Event>) -> str needs { radio.platform.Native } {
-    // IPC reads can split UTF-8; validate only after assembling a complete line.
-    let result = radio.platform.read_fd_bytes(player.ipc)
-    let error = player.consume_ipc(result.data.view_of(), mut events)
-    if !error.is_empty() {
-        return error
+priv fn Player.read_ipc(mut player: Player, mut events: Vec<Event>) -> str needs { std.os.Libc } {
+    let .Some(fd) = player.ipc else { return "" }
+    let buf: [u8; 8192] = [0; 8192]
+    let size = std.os.recv(fd, mut buf) catch {
+        std.os.Errno { code } => {
+            if code == std.os.EAGAIN { return "" }
+            return "mpv disconnected; press Enter to retry"
+        },
     }
-    if result.closed {
+    if size == 0 {
         return "mpv disconnected; press Enter to retry"
     }
-    ""
+    // IPC reads can split UTF-8; validate only after assembling a complete line.
+    player.consume_ipc(buf[0..size], mut events)
 }
 
 priv fn Player.consume_ipc(mut player: Player, chunk: [u8], mut events: Vec<Event>) -> str {
@@ -401,14 +440,20 @@ priv fn PlaybackMetadata.publish_title(mut metadata: PlaybackMetadata, mut event
     }
 }
 
-priv fn Player.read_bands(mut player: Player, mut events: Vec<Event>) needs { radio.platform.Native } {
-    if player.band_output < 0 {
+priv fn Player.read_bands(mut player: Player, mut child: std.sys.IoChild, mut events: Vec<Event>) {
+    if !player.band_output {
         return
     }
-    let result = radio.platform.read_fd(player.band_output)
-    if !result.data.is_empty() {
+    let bytes = std.bytes.Bytes.new()
+    let size = child.read_stdout_within(mut bytes, 0) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .TimedOut || kind == .WouldBlock { return }
+            0
+        },
+    }
+    if size != 0 {
         let pending = std.mem.take(mut player.band_buffer)
-        pending.push(result.data)
+        pending.push(std.bytes.Bytes.into_str_lossy(move bytes))
         let offset: u64 = 0
         while offset < pending.len() {
             let end = pending.find_from("\n", offset) ?? break
@@ -421,10 +466,8 @@ priv fn Player.read_bands(mut player: Player, mut events: Vec<Event>) needs { ra
         if pending.len() - offset <= 4096 {
             player.band_buffer = pending[offset..pending.len()].clone()
         }
-    }
-    if result.closed {
-        radio.platform.close_fd(player.band_output)
-        player.band_output = -1
+    } else {
+        player.band_output = false
         player.latest_bands = ""
         events.push(.AudioLevel(""))
     }
@@ -494,6 +537,7 @@ priv fn loudness_bar(db: f64) -> str {
 
 test "mpv IPC publishes playback, buffering, and clean ICY metadata" {
     let player = new()
+    defer provide { radio.http.Offline, std.sys.SystemProcess, std.os.Libc } { Player.close(move player) }
     let events: Vec<Event> = []
     assert player.handle_ipc("{\"event\":\"property-change\",\"name\":\"metadata\",\"data\":{\"icy-title\":\"  Artist — Track\\u0007  \",\"title\":\"fallback\"}}", mut events) == ""
     assert player.handle_ipc("{\"event\":\"property-change\",\"name\":\"media-title\",\"data\":\"Radio\"}", mut events) == ""
@@ -509,6 +553,7 @@ test "mpv IPC publishes playback, buffering, and clean ICY metadata" {
 
 test "mpv IPC frames split UTF-8 and adjacent responses" {
     let player = new()
+    defer provide { radio.http.Offline, std.sys.SystemProcess, std.os.Libc } { Player.close(move player) }
     let events: Vec<Event> = []
     let wire = "{\"event\":\"playback-restart\"}\n{\"event\":\"property-change\",\"name\":\"media-title\",\"data\":\"Café\"}\n"
     let bytes = std.bytes.of_str(wire)
@@ -523,6 +568,7 @@ test "mpv IPC frames split UTF-8 and adjacent responses" {
 
 test "mpv HLS suppresses playlist filenames and prefers manifest titles" {
     let player = new()
+    defer provide { radio.http.Offline, std.sys.SystemProcess, std.os.Libc } { Player.close(move player) }
     let events: Vec<Event> = []
     assert player.handle_ipc("{\"event\":\"property-change\",\"name\":\"media-title\",\"data\":\"index.m3u8\"}", mut events) == ""
     assert player.handle_ipc("{\"event\":\"property-change\",\"name\":\"file-format\",\"data\":\"hls\"}", mut events) == ""
@@ -541,6 +587,7 @@ test "mpv HLS suppresses playlist filenames and prefers manifest titles" {
 
 test "mpv loudness recognizes silence and clears unavailable samples" {
     let player = new()
+    defer provide { radio.http.Offline, std.sys.SystemProcess, std.os.Libc } { Player.close(move player) }
     let events: Vec<Event> = []
     player.meter_setup = 7
     assert player.handle_ipc("{\"request_id\":7,\"error\":\"filter failed\"}", mut events) == ""
@@ -579,9 +626,80 @@ test "mpv finishes a band sample only with all three levels in one frame" {
 
 test "mpv reports malformed IPC and stream endings" {
     let player = new()
+    defer provide { radio.http.Offline, std.sys.SystemProcess, std.os.Libc } { Player.close(move player) }
     let events: Vec<Event> = []
     assert player.handle_ipc("{oops}", mut events) == "Invalid mpv IPC response"
     assert player.handle_ipc("{\"event\":\"end-file\",\"reason\":\"eof\"}", mut events) == "Stream ended (eof): press Enter to retry"
     assert player.handle_ipc("{\"request_id\":2,\"error\":\"command failed\"}", mut events) == "mpv: command failed"
     assert events.is_empty()
+}
+
+test "mpv IPC socket stays nonblocking and closes with its private directory" {
+    provide { radio.http.Offline, std.sys.SystemProcess, std.os.Libc } {
+        let player = new()
+        defer Player.close(move player)
+        player.dir = std.os.temp_dir("/tmp", "interstellarfm-test")?
+        let dir = player.dir.clone()
+        assert (std.sys.stat_mode(std.os.lstat(dir)?) & 511) == 448
+        let path = std.path.join(dir, SOCKET_NAME)
+        let listener = std.os.unix_listen(path, 1)?
+        defer std.os.close_quiet(move listener)
+        let fd = std.os.unix_connect_nonblocking(path)?
+        let previous = std.mem.replace(mut player.ipc, Option.Some(move fd))
+        match move previous {
+            .Some(socket) => std.os.close_quiet(move socket),
+            .None => (),
+        }
+        let peer = std.os.unix_accept(listener)?
+        defer std.os.close_quiet(move peer)
+        std.os.set_nonblocking(peer)?
+
+        let events: Vec<Event> = []
+        assert player.read_ipc(mut events) == "" && events.is_empty()
+        assert player.command("[\"get_property\",\"volume\"]") == 1
+        let buf: [u8; 128] = [0; 128]
+        let size = std.os.recv(peer, mut buf)?
+        assert std.text.from_utf8_lossy(buf[0..size]) == "{\"command\":[\"get_property\",\"volume\"],\"request_id\":1}\n"
+        std.os.send_all(peer, "{\"event\":\"playback-restart\"}\n")?
+        assert player.read_ipc(mut events) == "" && events[0] is .Started
+
+        player.stop()
+        assert std.os.recv(peer, mut buf)? == 0
+        assert (try std.os.lstat(path)).is_err()
+        assert (try std.os.lstat(dir)).is_err()
+    }
+}
+
+test "mpv child stop sends TERM and force-reaps a child that ignores it" {
+    provide { radio.http.Offline, std.sys.SystemProcess, std.os.Libc } {
+        let scratch = std.os.temp_dir("/tmp", "interstellarfm-test")?
+        defer { let _ = try std.os.remove_all(scratch) }
+        let marker = std.path.join(scratch, "terminated")
+        for script in [
+            r"trap '' TERM; printf ready; while :; do :; done",
+            r#"trap 'printf stopped > "$1"; exit 0' TERM; printf ready; while :; do :; done"#,
+        ] {
+            let player = new()
+            defer Player.close(move player)
+            let cmd = std.sys.command("/bin/sh")
+            std.sys.arg(mut cmd, "-c")
+            std.sys.arg(mut cmd, script)
+            std.sys.arg(mut cmd, "mpv-test")
+            std.sys.arg(mut cmd, marker)
+            let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+                stdin: .Null, stdout: .Capture, stderr: .Null, own_group: false, reset_sigpipe: true,
+            })?
+            let pid = child.pid().to_u64()
+            let bytes = std.bytes.Bytes.new()
+            let size = try child.read_stdout_within(mut bytes, 2_000_000_000)
+            player.set_child(move child)
+            assert size == .Ok(5) && std.text.from_utf8_lossy(bytes.view_of()) == "ready"
+            player.stop()
+            let probe = try std.sys.Process.kill(pid, 0)
+            assert probe is .Err(std.os.Errno { code }) && code == std.os.ESRCH
+        }
+        let contents = std.bytes.Bytes.new()
+        std.os.read_file(marker, mut contents)?
+        assert std.text.from_utf8_lossy(contents.view_of()) == "stopped"
+    }
 }

@@ -152,11 +152,11 @@ Include this in the MVP, without requiring a Radio Browser listing or connection
 
 | Concern | Implementation |
 | --- | --- |
-| TUI | Blood's `terminal` grid and diff encoder; POSIX terminal I/O |
-| Event handling | One application event loop polling input, HTTP jobs, and mpv IPC |
-| HTTP | libcurl through the native shim, with timeouts and bounded retries |
+| TUI | Blood's `terminal` host, input decoder, grid, and diff encoder |
+| Event handling | One foreground event loop polling input, HTTP jobs, and mpv IPC |
+| HTTP | Blood's `http.Client`, with timeouts, byte limits, and bounded retries |
 | Data/config serialization | `std.json` and Blood's `toml` package |
-| Platform boundary | `radio.platform.Native` provides POSIX operations and libcurl |
+| Platform access | Blood standard library filesystem, process, and Unix socket APIs |
 | Audio | External `mpv`, using JSON IPC over a private Unix socket |
 | Tests | `blood test` for fixtures and local mocks; a PTY with real mpv for smoke tests |
 
@@ -183,10 +183,10 @@ blood/
   playlist.blood           # Bounded local/remote PLS imports
   config.blood             # Defaults, TOML loading, validation
   storage.blood            # Versioned persistence and atomic writes
-  platform.blood           # Blood-to-native bindings
+  files.blood              # Files, instance locking, and durable saves
+  http.blood               # Scoped asynchronous requests and HTTP policy
+  url.blood                # HTTP(S) URL validation and reference resolution
   *_tests.blood            # Fixtures and tests (also co-located with modules)
-native/
-  platform.c               # POSIX and libcurl shim
 scripts/
   smoke-test.py            # PTY and real mpv integration checks
 ```

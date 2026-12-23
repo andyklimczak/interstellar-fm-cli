@@ -1,0 +1,161 @@
+namespace radio.http
+
+test "radio.http Retry-After accepts only bounded numeric seconds" {
+    assert retry_after(" \t+0\t ") == 0
+    assert retry_after("18446744073709551615") == std.u64.MAX
+    assert retry_after("18446744073709551616") == 30
+    assert retry_after("-1") == 30
+    assert retry_after("+") == 30
+    assert retry_after("Fri, 31 Dec 1999 23:59:59 GMT") == 30
+}
+
+priv fn test_policy() needs { http.Client, http.ClientStubCtrl, std.sys.Clock } fails { http.InvalidHeader } {
+    let redirect = http.ClientHeaders.new()
+    redirect.set("Location", "../rate?x=%26#ignored")?
+    http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Exact { path: "/old/start" }, 302, move redirect, [1, 2, 3, 4, 5]))
+    let retry = http.ClientHeaders.new()
+    retry.set("Retry-After", "+7")?
+    http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Exact { path: "/rate" }, 429, move retry, ['x', 255]))
+    let loop_headers = http.ClientHeaders.new()
+    loop_headers.set("Location", "/loop")?
+    http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Exact { path: "/loop" }, 308, move loop_headers, []))
+    http.ClientStubCtrl.on_get("/empty", 204, "")
+    http.ClientStubCtrl.set_chunk_size(1)
+    let deadline = std.sys.Clock.now() + 2_000_000_000
+    let response = transfer("http://example.test/old/start", deadline, 2)
+    assert response.status == 429 && response.retry_after == 7 && response.error.is_empty()
+    assert response.url == "http://example.test/rate?x=%26"
+    assert !response.valid_utf8 && response.body == "x�"
+    let all = http.ClientStubCtrl.requests()
+    assert all.len() == 2
+    assert all[0].headers.get("User-Agent") == .Some("interstellarfm-cli/0.1.0")
+    assert all[1].timeout.total_ms <= all[0].timeout.total_ms
+    let over = transfer("http://example.test/rate", deadline, 1)
+    assert over.status == 429 && over.retry_after == 7 && over.body.is_empty() && !over.valid_utf8
+    assert over.error == "HTTP response exceeds byte limit"
+    let empty = transfer("http://example.test/empty", deadline, 0)
+    assert empty.status == 204 && empty.valid_utf8 && empty.error.is_empty()
+    http.ClientStubCtrl.clear_requests()
+    let cycle = transfer("http://example.test/loop", deadline, 0)
+    assert cycle.status == 308 && cycle.error == "Too many HTTP redirects"
+    assert http.ClientStubCtrl.request_count() == 6
+    assert http.ClientStubCtrl.open_body_count() == 0
+}
+
+test "radio.http reports final status and URL, enforces byte and redirect limits, and closes bodies" {
+    provide { std.sys.Clock.Live, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        test_policy()?
+    }
+}
+
+test "radio.http shares a single deadline across redirects" {
+    provide { std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let headers = http.ClientHeaders.new()
+        headers.set("Location", "/final")?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Exact { path: "/old" }, 302, move headers, []))
+        http.ClientStubCtrl.on_get("/final", 200, "body")
+        std.sys.Clock.Test.set_step(std.time.millis(1))
+        let deadline = std.sys.Clock.now() + 4_000_000
+        let response = transfer("http://example.test/old", deadline, 16)
+        let requests = http.ClientStubCtrl.requests()
+        assert requests.len() == 2
+        assert requests[1].timeout.total_ms < requests[0].timeout.total_ms
+        assert response.error == "HTTP request timed out" && response.url == "http://example.test/final"
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+priv fn with_workers(body: || -> bool from { body }) -> bool needs { Transport, std.tasks.Tasks } {
+    let foreground = std.perf.thread_id()
+    scope {
+        let first = fork { worker(foreground) }
+        let second = fork { worker(foreground) }
+        defer {
+            stop_workers()
+            std.tasks.Task.join_ok<()>(move first)
+            std.tasks.Task.join_ok<()>(move second)
+        }
+        body()
+    }
+}
+
+priv fn check_worker() -> bool needs { Transport, std.sys.Clock } {
+    let .Some(request) = start("http://example.test/worker", 16, 2000) else { return false }
+    while !request.ready() { std.sys.Clock.sleep(std.time.millis(1)) }
+    let response = request.finish()
+    let retired = request.finish()
+    request.ready() && retired.status == 0 && retired.error == "Invalid HTTP request" &&
+        response.status == 200 && response.body == "worker body" && response.valid_utf8 && response.error.is_empty()
+}
+
+test "radio.http workers deliver nonblocking request results and close body handles" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_get("/worker", 200, "worker body")
+        provide { Live } {
+            assert with_workers(|| check_worker())
+            assert http.ClientStubCtrl.open_body_count() == 0
+        }
+    }
+}
+
+priv fn wait_readable(fd: std.os.Fd, timeout_ns: u64) -> bool needs { std.sys.Poll } fails { std.sys.IoError } {
+    let p = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut p) ?? () }
+    std.sys.Poll.register_fd(mut p, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    std.sys.Poll.wait(mut p, mut events, .Some(timeout_ns))? != 0
+}
+
+priv fn accept_peer(listener: std.os.Fd) -> std.os.Fd needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    if !wait_readable(listener, 2_000_000_000)? { fail std.sys.io_of(std.os.ETIMEDOUT, "test server accept") }
+    std.sys.Net.accept_nonblocking(listener)?
+}
+
+priv fn recv_eof(peer: std.os.Fd) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let deadline = std.sys.Clock.now() + 2_000_000_000
+    let bytes = std.bytes.Bytes.new()
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline || !wait_readable(peer, deadline - now)? { return false }
+        bytes.clear()
+        if std.sys.Net.recv_upto(peer, mut bytes, 4096)? == 0 { return true }
+    }
+}
+
+priv fn check_live(listener: std.os.Fd, port: u16) -> bool needs { Transport, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    assert start("file:///etc/hosts", 16, 100) == .None
+    let .Some(cancelled) = start("http://127.0.0.1:$port/cancel", 16, 10_000) else { return false }
+    let peer = try { accept_peer(listener)? } catch { std.sys.IoError { .. } => return false }
+    defer std.sys.Net.close_quiet(move peer)
+    let was_pending = !cancelled.ready()
+    cancelled.cancel()
+    let eof = try { recv_eof(peer)? } catch { std.sys.IoError { .. } => false }
+    if !was_pending || !eof || cancelled.finish().status != 0 { return false }
+
+    let .Some(request) = start("http://127.0.0.1:$port/live", 16, 2000) else { return false }
+    let response_peer = try { accept_peer(listener)? } catch { std.sys.IoError { .. } => return false }
+    defer std.sys.Net.close_quiet(move response_peer)
+    let wire = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ntest"
+    try { std.sys.Net.send(response_peer, wire)? } catch { std.sys.IoError { .. } => return false }
+    while !request.ready() { std.sys.Clock.sleep(std.time.millis(1)) }
+    let result = request.finish()
+    result.status == 200 && result.body == "test" && result.error.is_empty()
+}
+
+test "radio.http live workers cancel one socket promptly and still serve another request" {
+    if std.perf.steps() != 0 { return }
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x7f00_0001), 0), std.sys.ListenOptions {})?
+        let port = try { std.sys.Net.local_port(listener)? } catch {
+            err => { std.sys.Net.close_quiet(move listener); fail err },
+        }
+        let succeeded = provide { http.Client.Reactor(client_config()) } {
+            provide { Live } {
+                with_workers(|| check_live(listener, port)) &&
+                    http.ClientReactorCtrl.open_body_count() == 0 && http.ClientReactorCtrl.active_count() == 0
+            }
+        }
+        std.sys.Net.close_quiet(move listener)
+        assert succeeded
+    }
+}

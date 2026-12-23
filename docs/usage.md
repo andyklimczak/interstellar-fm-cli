@@ -70,9 +70,11 @@ break them. Duplicate custom URLs are skipped. An optional name overrides a sing
 entry's title; multiple entries keep their individual titles.
 
 Imports are limited to 1 MiB and 500 entries, with bounded redirects and request timeouts.
-Only HTTP/HTTPS streams are supported. Relative URLs resolve against a remote playlist's
-final URL; local playlists require absolute stream URLs. Nested `.pls` imports, local
-audio files, and other protocols are unsupported.
+Only HTTP/HTTPS streams are supported. Use URLs without embedded credentials and
+percent-encode spaces and non-ASCII path/query characters. Relative URLs resolve
+against a remote playlist's final URL; local playlists require absolute stream URLs.
+Nested `.pls` imports, local audio files, and other protocols are unsupported. The
+CLI's own HTTP client uses IPv4; mpv handles audio connections separately.
 
 ## Playback
 

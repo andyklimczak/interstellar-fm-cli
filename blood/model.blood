@@ -48,23 +48,26 @@ pub fn empty_library() -> Library {
     Library {}
 }
 
-pub fn custom(url: str, name: str, source: Option<str>) -> Station needs { radio.platform.Native } {
+pub fn custom(url: str, name: str, source: Option<str>) -> Station needs { std.sys.Random } fails { Error } {
     let trimmed = name.trim()
-    let host = radio.platform.url_host(url)
+    let host = radio.url.host(url)
     let label = if !trimmed.is_empty() { clean(trimmed) }
         else if !host.is_empty() { host }
         else { "Custom station" }
+    let id = try { std.Uuid.v4()?.text() } catch {
+        std.os.Errno { .. } => fail Error { text: "Could not generate a station ID" },
+    }
     Station {
-        id: StationId { source: "custom", id: radio.platform.uuid() },
+        id: StationId { source: "custom", id },
         name: label,
         url: url.clone(),
         playlist_source: source.clone(),
     }
 }
 
-pub fn Station.uses_default_custom_name(s: Station) -> bool needs { radio.platform.Native } {
+pub fn Station.uses_default_custom_name(s: Station) -> bool {
     if s.id.source != "custom" { return false }
-    let host = radio.platform.url_host(s.url)
+    let host = radio.url.host(s.url)
     !host.is_empty() && host == s.name
 }
 
@@ -106,7 +109,7 @@ pub fn Library.remove(mut library: Library, id: StationId) {
 }
 
 /// Reuse the custom identity from history when the same URL is imported again.
-pub fn Library.add(mut library: Library, move s: Station) -> bool needs { radio.platform.Native } {
+pub fn Library.add(mut library: Library, move s: Station) -> bool {
     if s.id.source == "custom" {
         for saved in library.favorites {
             if saved.id.source == "custom" && same_url(saved.url, s.url) { return false }
@@ -123,7 +126,7 @@ pub fn Library.add(mut library: Library, move s: Station) -> bool needs { radio.
     true
 }
 
-pub fn Library.record(mut library: Library, move s: Station, limit: u64) needs { radio.platform.Native } {
+pub fn Library.record(mut library: Library, move s: Station, limit: u64) needs { std.sys.Clock } {
     if limit == 0 {
         library.history.clear()
         return
@@ -136,14 +139,10 @@ pub fn Library.record(mut library: Library, move s: Station, limit: u64) needs {
     library.history.truncate(limit)
 }
 
-pub fn same_url(a: str, b: str) -> bool needs { radio.platform.Native } {
+pub fn same_url(a: str, b: str) -> bool {
     if a == b { return true }
-    let a_url = radio.platform.url_join("", a)
-    let b_url = radio.platform.url_join("", b)
-    if a_url.is_empty() || b_url.is_empty() { return false }
-    let a_end = a_url.find("#") ?? a_url.len()
-    let b_end = b_url.find("#") ?? b_url.len()
-    a_url[0..a_end] == b_url[0..b_end]
+    let a_url = radio.url.join("", a)
+    !a_url.is_empty() && a_url == radio.url.join("", b)
 }
 
 @derive(Copy)

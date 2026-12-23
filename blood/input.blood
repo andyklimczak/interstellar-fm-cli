@@ -118,111 +118,64 @@ pub fn Keymap.help(k: Keymap) -> Vec<str> {
 pub enum Input { Key(str), Paste(str) }
 
 pub struct Decoder {
-    priv pending: str = ""
-    priv paste: str = ""
-    priv in_paste: bool = false
+    priv stream: terminal.InputStream
+    priv pending: std.bytes.Bytes
 }
 
-pub fn decoder() -> Decoder { Decoder {} }
+pub fn decoder() -> Decoder {
+    Decoder { stream: terminal.input_stream(), pending: std.bytes.Bytes.with_capacity(4096) }
+}
 
-priv fn escape_key(sequence: str) -> str {
-    match sequence {
-        "\x1b[A" | "\x1bOA" => "up",
-        "\x1b[B" | "\x1bOB" => "down",
-        "\x1b[C" | "\x1bOC" => "right",
-        "\x1b[D" | "\x1bOD" => "left",
-        "\x1b[H" | "\x1bOH" | "\x1b[1~" | "\x1b[7~" => "home",
-        "\x1b[F" | "\x1bOF" | "\x1b[4~" | "\x1b[8~" => "end",
-        "\x1b[3~" => "delete",
-        "\x1b[5~" => "pageup",
-        "\x1b[6~" => "pagedown",
-        "\x1b[Z" => "shift+tab",
-        _ => "",
+pub fn Decoder.deadline(d: Decoder, until: u64) -> u64 { d.stream.wait_deadline(until) }
+
+priv fn key_name(code: u32, mods: u8) -> str {
+    if (mods & (terminal.MOD_ALT | terminal.MOD_SUPER)) != 0 { return "" }
+    let name = match code {
+        c if c == terminal.KEY_UP => "up",
+        c if c == terminal.KEY_DOWN => "down",
+        c if c == terminal.KEY_LEFT => "left",
+        c if c == terminal.KEY_RIGHT => "right",
+        c if c == terminal.KEY_HOME => "home",
+        c if c == terminal.KEY_END => "end",
+        c if c == terminal.KEY_DELETE => "delete",
+        c if c == terminal.KEY_PAGE_UP => "pageup",
+        c if c == terminal.KEY_PAGE_DOWN => "pagedown",
+        c if c == terminal.KEY_TAB => if (mods & terminal.MOD_SHIFT) != 0 { "shift+tab" } else { "tab" },
+        c if c == terminal.KEY_ENTER => "enter",
+        c if c == terminal.KEY_BACKSPACE => "backspace",
+        c if c == terminal.KEY_ESCAPE => "esc",
+        32 => "space",
+        // Unhandled Kitty functional keys live in this slice of the private-use area.
+        _ => if code >= 32 && !(code >= 57344 && code <= 57454) { std.text.from_scalar(code) } else { "" },
     }
+    if !name.is_empty() && (mods & terminal.MOD_CTRL) != 0 { "ctrl+$name" } else { name }
 }
 
-priv fn Decoder.add_paste(mut d: Decoder, text: str) {
-    // The editor accepts at most 8192 Unicode scalars per paste, at most four bytes each.
-    if d.paste.len() < 32768 {
-        let cap = text.floor_char_boundary(std.num.min(text.len(), 32768 - d.paste.len()))
-        d.paste.push(text[0..cap])
-    }
-}
-
-/// Decode a terminal read. An idle read resolves a standalone Escape, while a partial bracketed
-/// paste remains buffered until its closing marker arrives.
-pub fn Decoder.feed(mut d: Decoder, chunk: str) -> Vec<Input> {
-    d.pending.push(chunk)
-    let text = std.mem.take(mut d.pending)
-    let i: u64 = 0
+pub fn Decoder.feed(mut d: Decoder, chunk: [u8], now: u64, report: bool) -> Vec<Input> {
+    d.pending.push_bytes(chunk)
     let events: Vec<Input> = []
-    let closing = "\x1b[201~"
-    while i < text.len() {
-        if d.in_paste {
-            let end = text.find_from(closing, i) ?? text.len()
-            if end < text.len() {
-                d.add_paste(text[i..end])
-                events.push(Input.Paste(std.mem.take(mut d.paste)))
-                d.in_paste = false
-                i = end + closing.len()
-                continue
-            }
-            let cut = text.len()
-            for n in 1..std.num.min(closing.len(), text.len() - i + 1) {
-                let at = text.len() - n
-                if text.byte(at) == 27 && closing.starts_with(text[at..]) { cut = at; break }
-            }
-            d.add_paste(text[i..cut])
-            d.pending = text[cut..].clone()
-            break
-        }
-        let b = text.byte(i)
-        if b == 27 {
-            if i + 1 == text.len() {
-                if chunk.is_empty() { events.push(Input.Key("esc")) }
-                else { d.pending = text[i..].clone() }
-                break
-            }
-            let prefix = text.byte(i + 1)
-            if prefix == '[' || prefix == 'O' {
-                let end = i + 2
-                while end < text.len() && (text.byte(end) < 64 || text.byte(end) > 126) { end += 1 }
-                if end >= text.len() {
-                    if !chunk.is_empty() && end - i < 32 { d.pending = text[i..].clone() }
-                    break
+    loop {
+        let bytes = d.pending.view_of()
+        let event = if report { terminal.decode_host_report(mut d.stream, bytes, now) }
+                    else { terminal.decode(mut d.stream, bytes, now) }
+        match event {
+            .None => break,
+            .Key { code, mods, kind, .. } => {
+                if kind != terminal.KEY_RELEASE {
+                    let key = key_name(code, mods)
+                    if !key.is_empty() { events.push(.Key(key)) }
                 }
-                let sequence = text[i..end + 1]
-                if sequence == "\x1b[200~" { d.in_paste = true }
-                else {
-                    let key = escape_key(sequence)
-                    if !key.is_empty() { events.push(Input.Key(key)) }
-                }
-                i = end + 1
-            } else if prefix == 27 || prefix < 32 {
-                events.push(Input.Key("esc"))
-                i += 1
-            } else {
-                // Alt+character (unmapped by this app).
-                let decoded = std.text.decode_char(text, i + 1)
-                i += 1 + decoded.len
-            }
-        } else if b < 32 || b == 127 {
-            let key = match b {
-                '\r' | '\n' => "enter",
-                '\t' => "tab",
-                8 | 127 => "backspace",
-                _ => if b > 0 && b <= 26 { "ctrl+${std.text.from_scalar((b + 96).to_u32())}" } else { "" },
-            }
-            if !key.is_empty() { events.push(Input.Key(key)) }
-            i += 1
-        } else {
-            let decoded = std.text.decode_char(text, i)
-            let next = i + decoded.len
-            let key = if b == ' ' { "space" } else { text[i..next].clone() }
-            events.push(Input.Key(key))
-            i = next
+            },
+            .Paste { span } => {
+                let bytes = d.pending.view_span(span)
+                // Leave enough bytes for 8192 full UTF-8 scalars, discarding the rest.
+                let end = std.num.min(bytes.len(), 32768)
+                events.push(.Paste(std.text.from_utf8_lossy(bytes[0..end])))
+            },
+            _ => (),
         }
     }
+    terminal.compact_input(mut d.stream, mut d.pending)
     events
 }
 
@@ -257,17 +210,18 @@ test "remapping replaces defaults and detects reserved and overlapping keys" {
 
 test "arrows and split bracketed paste do not run shortcuts" {
     let d = decoder()
-    assert d.feed("\x1b[").is_empty()
-    let arrows = d.feed("A")
-    assert arrows[0] is .Key(k) && k == "up"
-    assert d.feed("\x1b[200~q好\x1b[20").is_empty()
-    let paste = d.feed("1~\t")
+    assert d.feed(b"\x1b[", 1, false).is_empty()
+    let arrows = d.feed(b"A", 2, false)
+    assert arrows.get_view(0) is .Some(.Key(k)) && k == "up"
+    assert d.feed(b"\x1b[200~q\xe5", 3, false).is_empty()
+    assert d.feed(b"\xa5\xbd\x1b[20", 4, false).is_empty()
+    let paste = d.feed(b"1~\t", 5, false)
     assert paste.len() == 2
     assert paste[0] is .Paste(p) && p == "q好"
     assert paste[1] is .Key(k) && k == "tab"
-    assert d.feed("\x1b").is_empty()
-    let escaped = d.feed("")
-    assert escaped[0] is .Key(k) && k == "esc"
+    assert d.feed(b"\x1b", 6, false).is_empty()
+    let escaped = d.feed(b"", 1_000_000_000, false)
+    assert escaped.get_view(0) is .Some(.Key(k)) && k == "esc"
 }
 
 test "backspace removes one scalar" {

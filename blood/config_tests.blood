@@ -1,7 +1,7 @@
 namespace radio.config;
 
 test "TOML config loads defaults, escaped values, and keybinding arrays" {
-    provide { std.sys.Host, radio.platform.Native } {
+    provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("radio-config")?
         defer { std.r#test.TempDir.close(move dir)? }
         let path = dir.join("config.toml")?
@@ -43,13 +43,22 @@ test "TOML config loads defaults, escaped values, and keybinding arrays" {
     }
 }
 
+test "config user_dir uses XDG, falls back to HOME, and preserves lossy environment paths" {
+    provide { std.sys.Env.Test } {
+        let missing = try { user_dir("XDG_CONFIG_HOME", ".config")?; false } catch { Error { .. } => true }
+        assert missing
+        std.sys.Env.Test.set("HOME", "/test/home")
+        assert user_dir("XDG_CONFIG_HOME", ".config")? == "/test/home/.config/interstellarfm-cli"
+        std.sys.Env.Test.set_bytes("XDG_CONFIG_HOME", ['/', 0xff])?
+        assert user_dir("XDG_CONFIG_HOME", ".config")? == "/\u{fffd}/interstellarfm-cli"
+    }
+}
+
 test "TOML config rejects unknown settings, incorrect types, and invalid ranges" {
-    provide { radio.platform.Native } {
-        for text in ["unknown = true", "history_limit = 0", "debounce_ms = 5001", "accent = 'purple'",
-                     "mpv_path = false", "api_base = 'http://example.com'", "audio_meter_mode = 'linear'",
-                     "keybindings = { favorite = [1] }", "audio_meter = true\naudio_meter = false"] {
-            let error = try { parse(text, "test.toml")?; "" } catch { Error { text } => text }
-            assert !error.is_empty()
-        }
+    for text in ["unknown = true", "history_limit = 0", "debounce_ms = 5001", "accent = 'purple'",
+                 "mpv_path = false", "api_base = 'http://example.com'", "audio_meter_mode = 'linear'",
+                 "keybindings = { favorite = [1] }", "audio_meter = true\naudio_meter = false"] {
+        let error = try { parse(text, "test.toml")?; "" } catch { Error { text } => text }
+        assert !error.is_empty()
     }
 }

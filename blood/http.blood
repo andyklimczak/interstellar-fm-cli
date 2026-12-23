@@ -1,0 +1,337 @@
+namespace radio.http
+
+priv const DEFAULT_RETRY_AFTER: u64 = 30
+priv const MAX_REDIRECTS: u64 = 5
+priv const NS_PER_MS: u64 = 1_000_000
+priv const MAX_QUEUED: u64 = 16
+pub const WORKERS: u64 = 4
+priv const MAX_REQUESTS: u64 = MAX_QUEUED + WORKERS
+
+/// Only GET is exposed. Keep HTTP and local addresses available for user-supplied playlists.
+pub fn client_config() -> http.ClientReactorConfig {
+    http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true).with_max_idle_per_host(0)
+}
+
+pub struct Response {
+    pub status: u64,
+    pub retry_after: u64,
+    pub url: str,
+    pub body: str,
+    pub valid_utf8: bool,
+    pub error: str,
+}
+
+/// A copyable ticket for a request owned by the current Transport instance.
+@derive(Copy, Eq)
+pub struct Request {
+    priv id: u64,
+}
+
+priv struct Pending {
+    priv ticket: Request,
+    priv result: std.sync.Channel<Response>,
+    priv cancel_source: std.tasks.CancelSource,
+    priv url: str,
+    priv deadline: u64,
+}
+
+priv struct Job {
+    priv result: std.sync.Sink<Response>,
+    priv cancel_source: std.tasks.CancelSource,
+    priv url: str,
+    priv deadline: u64,
+    priv max_bytes: u64,
+}
+
+priv struct Registry {
+    stopping: bool = false,
+    entries: Vec<Pending> = [],
+}
+
+pub shareable service Transport {
+    priv fn submit(url: str, max_bytes: u64, timeout_ms: u64) -> Option<Request>
+    priv fn ready(ticket: Request) -> bool
+    priv fn finish(ticket: Request) -> Response
+    priv fn cancel(ticket: Request)
+    priv fn work()
+    priv fn stop()
+}
+
+/// Run in a background `std.tasks.PoolTasks` fork. Pass the submitting thread's ID,
+/// captured before forking.
+pub fn worker(foreground: u64) needs { Transport } {
+    // PoolTasks can fall back to inline on resource exhaustion. Never wait for foreground
+    // submissions from an inline job.
+    if std.perf.thread_id() != foreground { Transport.work() }
+}
+
+/// Stop accepting requests and cancel outstanding transfers. Join the workers afterwards;
+/// v0.0.19's synchronous host DNS must return before a worker can finish.
+pub fn stop_workers() needs { Transport } { Transport.stop() }
+
+/// Queues an HTTP(S) GET without doing DNS or network I/O on the caller.
+/// Returns None for an invalid URL or when no queue slot is available.
+pub fn start(url: str, max_bytes: u64, timeout_ms: u64) -> Option<Request> needs { Transport } {
+    Transport.submit(url, max_bytes, timeout_ms)
+}
+
+/// Tests readiness without waiting for I/O, including after the deadline expires.
+/// A retired or foreign ticket is ready, but `finish` will return an error for it.
+pub fn Request.ready(request: Request) -> bool needs { Transport } { Transport.ready(request) }
+
+/// Retires the ticket and returns its result. Call only after `ready`.
+pub fn Request.finish(request: Request) -> Response needs { Transport } { Transport.finish(request) }
+
+/// Retires and cancels the request without joining its worker. A stale ticket has no effect.
+pub fn Request.cancel(request: Request) needs { Transport } { Transport.cancel(request) }
+
+priv fn Pending.ready(request: Pending) -> bool needs { std.sys.Clock } {
+    request.result.len() != 0 || request.result.is_closed() || std.sys.Clock.now() >= request.deadline
+}
+
+priv fn Pending.finish(move request: Pending) -> Response needs { std.sys.Clock } {
+    let Pending { result, cancel_source, url, deadline, .. } = move request
+    defer result.release()
+    defer cancel_source.close()
+    if result.try_recv() is .Ok(response) { return move response }
+    cancel_source.cancel()
+    let error = if std.sys.Clock.now() >= deadline { "HTTP request timed out" } else { "HTTP request did not complete" }
+    failed(url, 0, DEFAULT_RETRY_AFTER, error)
+}
+
+priv fn Pending.cancel(move request: Pending) {
+    let Pending { result, cancel_source, .. } = move request
+    cancel_source.cancel()
+    cancel_source.close()
+    result.release()
+}
+
+priv fn Job.release(move job: Job) {
+    let Job { cancel_source, result, .. } = move job
+    cancel_source.close()
+    result.release()
+}
+
+priv fn Registry.find(state: Registry, ticket: Request) -> Option<u64> {
+    for index in 0..state.entries.len() {
+        if state.entries[index].ticket == ticket { return .Some(index) }
+    }
+    .None
+}
+
+priv fn take_pending(registry: std.sync.Mutex<Registry>, ticket: Request) -> Option<Pending> {
+    std.sync.Mutex.with<Registry, Option<Pending>>(registry, |mut state: Registry| {
+        let .Some(index) = state.find(ticket) else { return .None }
+        try { .Some(state.entries.swap_remove(index)?) } catch { std.NotFound { .. } => .None }
+    })
+}
+
+priv fn cancel_pending(move requests: Vec<Pending>) {
+    for request in move requests { Pending.cancel(move request) }
+}
+
+/// Queue and workers are isolated to one application run. The caller joins the workers before
+/// exiting this layer, where any remaining queued submissions are released.
+pub layer Live: Transport needs { http.Client, std.sys.Clock, std.tasks.Tasks } {
+    let queue: std.sync.Channel<Job> = new_queue()
+    defer release_queue(move queue)
+    let registry: std.sync.Mutex<Registry> = new_registry()
+    defer release_registry(move registry)
+
+    fn submit(url: str, max_bytes: u64, timeout_ms: u64) -> Option<Request> {
+        let deadline = std.u64.saturating_add(std.sys.Clock.now(), std.u64.saturating_mul(std.num.max(timeout_ms, 1), NS_PER_MS))
+        let normalized = radio.url.join("", url)
+        if normalized.is_empty() { return .None }
+        std.sync.Mutex.with<Registry, Option<Request>>(registry, |mut state: Registry| {
+            if state.stopping || state.entries.len() >= MAX_REQUESTS { return .None }
+            let result = std.sync.Channel.new<Response>(1)
+            let source = std.tasks.CancelSource.new()
+            let job = Job { result: result.sink(), cancel_source: source.share(), url: normalized.clone(), deadline, max_bytes }
+            match queue.try_send(move job) {
+                .Ok(_) => {
+                    let ticket = Request { id: std.sync.next_unique_id() }
+                    state.entries.push(Pending { ticket, result: move result, cancel_source: move source, url: normalized.clone(), deadline })
+                    .Some(ticket)
+                },
+                .Err(.Full { item }) | .Err(.Closed { item }) => {
+                    item.release()
+                    source.close()
+                    result.release()
+                    .None
+                },
+            }
+        })
+    }
+
+    fn ready(ticket: Request) -> bool {
+        std.sync.Mutex.with<Registry, bool>(registry, |mut state: Registry| {
+            let .Some(index) = state.find(ticket) else { return true }
+            state.entries[index].ready()
+        })
+    }
+
+    fn finish(ticket: Request) -> Response {
+        if take_pending(registry, ticket) is .Some(request) { return request.finish() }
+        failed("", 0, DEFAULT_RETRY_AFTER, "Invalid HTTP request")
+    }
+
+    fn cancel(ticket: Request) {
+        if take_pending(registry, ticket) is .Some(request) { request.cancel() }
+    }
+
+    fn work() {
+        loop {
+            let job = try { queue.recv()? } catch { std.sync.ChannelClosed {} => return }
+            if !job.cancel_source.is_cancelled() {
+                let response = transfer_job(job)
+                let _ = job.result.try_send(move response)
+            }
+            job.release()
+        }
+    }
+
+    fn stop() {
+        let requests = std.sync.Mutex.with<Registry, Vec<Pending>>(registry, |mut state: Registry| {
+            state.stopping = true
+            std.mem.replace(mut state.entries, [])
+        })
+        cancel_pending(move requests)
+        queue.close()
+    }
+}
+
+/// A transport for callers and tests that deliberately do not perform HTTP requests.
+pub layer Offline: Transport {
+    fn submit(_url: str, _max_bytes: u64, _timeout_ms: u64) -> Option<Request> { .None }
+    fn ready(_ticket: Request) -> bool { true }
+    fn finish(_ticket: Request) -> Response { failed("", 0, DEFAULT_RETRY_AFTER, "HTTP transport is offline") }
+    fn cancel(_ticket: Request) {}
+    fn work() {}
+    fn stop() {}
+}
+
+priv fn new_queue() -> std.sync.Channel<Job> { std.sync.Channel.new<Job>(MAX_QUEUED) }
+priv fn release_queue(move queue: std.sync.Channel<Job>) {
+    queue.close_drain(|move job: Job| { job.release() })
+}
+priv fn new_registry() -> std.sync.Mutex<Registry> { std.sync.Mutex.new<Registry>(Registry {}) }
+priv fn release_registry(move registry: std.sync.Mutex<Registry>) {
+    let Registry { entries, .. } = std.sync.Mutex.into_inner(move registry)
+    cancel_pending(move entries)
+}
+
+priv fn transfer_job(job: Job) -> Response needs { http.Client, std.sys.Clock, std.tasks.Tasks } {
+    let thread = std.perf.thread_id()
+    let inline = std.sync.Atomic.new<bool>(false)
+    scope {
+        let token = std.tasks.scope_token()
+        let watcher = fork {
+            // Bridge the owned cancellation handle to Client's ambient cancellation, with
+            // a separate scope per request. An inline fallback must not wait for itself.
+            if std.perf.thread_id() == thread {
+                inline.store(true, .Relaxed)
+            } else {
+                job.cancel_source.token().wait()
+                token.cancel()
+            }
+        }
+        defer {
+            job.cancel_source.cancel()
+            std.tasks.Task.join_ok<()>(move watcher)
+        }
+        if inline.load(.Relaxed) {
+            failed(job.url, 0, DEFAULT_RETRY_AFTER, "HTTP worker unavailable")
+        } else if job.cancel_source.is_cancelled() {
+            failed(job.url, 0, DEFAULT_RETRY_AFTER, "HTTP request cancelled")
+        } else {
+            transfer(job.url, job.deadline, job.max_bytes)
+        }
+    }
+}
+
+priv fn failed(url: str, status: u64, retry_after: u64, error: str) -> Response {
+    Response { status, retry_after, url: url.clone(), body: "", valid_utf8: false, error: error.clone() }
+}
+
+priv fn retry_after(value: str) -> u64 {
+    let lo: u64 = 0
+    let hi = value.len()
+    while lo < hi && (value.byte(lo) == ' ' || value.byte(lo) == '\t') { lo += 1 }
+    while hi > lo && (value.byte(hi - 1) == ' ' || value.byte(hi - 1) == '\t') { hi -= 1 }
+    if lo < hi && value.byte(lo) == '+' { lo += 1 }
+    if lo == hi { return DEFAULT_RETRY_AFTER }
+    let n: u64 = 0
+    for i in lo..hi {
+        let b = value.byte(i)
+        if b < '0' || b > '9' { return DEFAULT_RETRY_AFTER }
+        let digit = (b - '0').to_u64()
+        if n > (std.u64.MAX - digit) / 10 { return DEFAULT_RETRY_AFTER }
+        n = n * 10 + digit
+    }
+    n
+}
+
+priv enum Hop {
+    Redirect(str),
+    Finished(Response),
+}
+
+priv fn transfer(url: str, deadline: u64, max_bytes: u64) -> Response needs { http.Client, std.sys.Clock } {
+    let current = url.clone()
+    let redirects: u64 = 0
+    loop {
+        match get_hop(current, deadline, max_bytes, redirects) {
+            .Finished(response) => return move response,
+            .Redirect(next) => { current = move next; redirects += 1 },
+        }
+    }
+}
+
+priv fn get_hop(url: str, deadline: u64, max_bytes: u64, redirects: u64) -> Hop needs { http.Client, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now >= deadline { return .Finished(failed(url, 0, DEFAULT_RETRY_AFTER, "HTTP request timed out")) }
+    let remaining_ms = (deadline - now - 1) / NS_PER_MS + 1
+    let req = http.ClientRequest.get(url).with_timeout(http.ClientTimeout {
+        connect_ms: std.num.min(remaining_ms, 3000), headers_ms: remaining_ms,
+        idle_ms: remaining_ms, total_ms: remaining_ms,
+    }).with_max_response_bytes(max_bytes)
+    let request = try {
+        req.with_header("User-Agent", "interstellarfm-cli/0.1.0")?.with_header("Accept-Encoding", "identity")?
+    } catch {
+        err => return .Finished(failed(url, 0, DEFAULT_RETRY_AFTER, "Invalid HTTP request header: ${err}")),
+    }
+    let opened = try { http.Client.open(request)? } catch {
+        err => return .Finished(failed(url, 0, DEFAULT_RETRY_AFTER, err.describe())),
+    }
+    let (status, headers, body) = opened.into_parts()
+    defer body.close_quiet()
+    let retry = retry_after(headers.get("Retry-After") ?? "")
+    if std.sys.Clock.now() >= deadline { return .Finished(failed(url, status.to_u64(), retry, "HTTP request timed out")) }
+    if http.is_redirect(status) {
+        if headers.get("Location") is .Some(location) && !location.is_empty() {
+            if redirects == MAX_REDIRECTS { return .Finished(failed(url, status.to_u64(), retry, "Too many HTTP redirects")) }
+            let next = radio.url.join(url, location)
+            if next.is_empty() { return .Finished(failed(url, status.to_u64(), retry, "Invalid HTTP redirect URL")) }
+            return .Redirect(move next)
+        }
+    }
+    let bytes = std.bytes.Bytes.new()
+    loop {
+        if std.sys.Clock.now() >= deadline { return .Finished(failed(url, status.to_u64(), retry, "HTTP request timed out")) }
+        let count = std.num.min(16_384, std.u64.saturating_add(max_bytes - bytes.len(), 1))
+        let chunk = try { http.Client.read_body(mut body, count)? } catch {
+            err => return .Finished(failed(url, status.to_u64(), retry, err.describe())),
+        }
+        if chunk.data.len() > max_bytes - bytes.len() {
+            return .Finished(failed(url, status.to_u64(), retry, "HTTP response exceeds byte limit"))
+        }
+        bytes.push_bytes(chunk.data[0..chunk.data.len()])
+        if chunk.done { break }
+    }
+    if std.sys.Clock.now() >= deadline { return .Finished(failed(url, status.to_u64(), retry, "HTTP request timed out")) }
+    let valid_utf8 = std.bytes.is_valid_utf8(bytes.view_of())
+    .Finished(Response {
+        status: status.to_u64(), retry_after: retry, url: url.clone(),
+        body: std.bytes.Bytes.into_str_lossy(move bytes), valid_utf8, error: "",
+    })
+}

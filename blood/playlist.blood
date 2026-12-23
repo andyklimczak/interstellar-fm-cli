@@ -10,7 +10,7 @@ pub struct Error {
 
 priv enum Source {
     Direct(str),
-    Remote(u64),
+    Remote(radio.http.Request),
     Local,
     Failed(str),
     Done,
@@ -22,14 +22,7 @@ pub struct Import {
     priv pending: Source,
 }
 
-pub fn stream_url(value: str) -> str needs { radio.platform.Native } {
-    let url = radio.platform.url_join("", value.trim())
-    if !(url.starts_with("http://") || url.starts_with("https://")) || radio.platform.url_host(url).is_empty() {
-        return ""
-    }
-    let end = url.find("#") ?? url.len()
-    url[0..end].clone()
-}
+pub fn stream_url(value: str) -> str { radio.url.join("", value.trim()) }
 
 pub fn is_pls(url: str) -> bool {
     let scheme_end = url.find("://") ?? url.len()
@@ -45,13 +38,15 @@ priv fn has_pls_suffix(text: str, end: u64) -> bool {
         && std.text.ascii_lower(text.byte(end - 2)) == 'l' && std.text.ascii_lower(text.byte(end - 1)) == 's'
 }
 
-pub fn begin(source: str, name: str) -> Import needs { radio.platform.Native } {
+pub fn begin(source: str, name: str) -> Import needs { radio.http.Transport } {
     let trimmed = source.trim()
     let url = stream_url(trimmed)
     let pending = if !url.is_empty() {
         if is_pls(url) {
-            let handle = radio.platform.http_start(url, MAX_BYTES, REQUEST_TIMEOUT_MS)
-            if handle == 0 { Source.Failed("Cannot start playlist request") } else { Source.Remote(handle) }
+            match radio.http.start(url, MAX_BYTES, REQUEST_TIMEOUT_MS) {
+                .Some(handle) => Source.Remote(handle),
+                .None => Source.Failed("Cannot start playlist request"),
+            }
         } else {
             Source.Direct(url)
         }
@@ -63,19 +58,18 @@ pub fn begin(source: str, name: str) -> Import needs { radio.platform.Native } {
     Import { source: trimmed, name: name.clone(), pending }
 }
 
-pub fn Import.poll(import: Import) -> bool needs { radio.platform.Native } {
-    if import.pending is .Remote(handle) { return radio.platform.http_ready(handle) }
+pub fn Import.poll(import: Import) -> bool needs { radio.http.Transport } {
+    if import.pending is .Remote(handle) { return handle.ready() }
     true
 }
 
-pub fn Import.finish(mut import: Import) -> Vec<radio.model.Station> needs { radio.platform.Native } fails { Error } {
+pub fn Import.finish(mut import: Import) -> Vec<radio.model.Station> needs { radio.http.Transport, std.sys.Env, std.sys.Fs, std.sys.Random } fails { Error } {
     if !import.poll() { fail Error { text: "Playlist import is still running" } }
     let pending = std.mem.replace(mut import.pending, Source.Done)
-    match pending {
-        .Direct(url) => [radio.model.custom(url, import.name, .None)],
+    match move pending {
+        .Direct(url) => [custom_station(url, import.name, .None)?],
         .Remote(handle) => {
-            defer { radio.platform.http_close(handle) }
-            let response = radio.platform.http_result(handle)
+            let response = handle.finish()
             if !response.error.is_empty() { fail Error { text: response.error.clone() } }
             if response.status >= 400 && response.status < 600 {
                 fail Error { text: "Playlist request returned HTTP ${response.status}" }
@@ -88,14 +82,17 @@ pub fn Import.finish(mut import: Import) -> Vec<radio.model.Station> needs { rad
     }
 }
 
-pub fn Import.cancel(mut import: Import) needs { radio.platform.Native } {
-    if import.pending is .Remote(handle) { radio.platform.http_close(handle) }
-    import.pending = .Done
+priv fn custom_station(url: str, name: str, source: Option<str>) -> radio.model.Station needs { std.sys.Random } fails { Error } {
+    radio.model.custom(url, name, source) catch { radio.model.Error { text } => fail Error { text } }
 }
 
-priv fn load_local(source: str, name: str) -> Vec<radio.model.Station> needs { radio.platform.Native } fails { Error } {
+pub fn Import.cancel(mut import: Import) needs { radio.http.Transport } {
+    if std.mem.replace(mut import.pending, Source.Done) is .Remote(handle) { handle.cancel() }
+}
+
+priv fn load_local(source: str, name: str) -> Vec<radio.model.Station> needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { Error } {
     let path = if source.starts_with("~/") {
-        let .Some(home) = radio.platform.env("HOME") else { fail Error { text: "HOME is unset" } }
+        let .Some(home) = radio.files.env("HOME") else { fail Error { text: "HOME is unset" } }
         std.path.join(home, source[2..].clone())
     } else {
         source.clone()
@@ -104,9 +101,9 @@ priv fn load_local(source: str, name: str) -> Vec<radio.model.Station> needs { r
     if path.len() - filename_start <= 4 || !has_pls_suffix(path, path.len()) {
         fail Error { text: "Enter an HTTP/HTTPS stream URL or a .pls file path" }
     }
-    if !radio.platform.path_exists(path) { fail Error { text: "Cannot read $path" } }
-    if !radio.platform.regular_file(path) { fail Error { text: "Playlist must be a regular file" } }
-    let file = radio.platform.read_file_lossy(path, MAX_BYTES + 1)
+    if !radio.files.path_exists(path) { fail Error { text: "Cannot read $path" } }
+    if !radio.files.regular_file(path) { fail Error { text: "Playlist must be a regular file" } }
+    let file = radio.files.read_file_lossy(path, MAX_BYTES + 1)
     if file.closed { fail Error { text: "Cannot read $path or playlist exceeds 1 MiB" } }
     parse(file.data, .None, source, name)?
 }
@@ -125,7 +122,7 @@ priv fn index_of(key: str, prefix: str) -> Option<u64> {
     .Some(index)
 }
 
-pub fn parse(text: str, base: Option<str>, source: str, name: str) -> Vec<radio.model.Station> needs { radio.platform.Native } fails { Error } {
+pub fn parse(text: str, base: Option<str>, source: str, name: str) -> Vec<radio.model.Station> needs { std.sys.Random } fails { Error } {
     if text.len() > MAX_BYTES { fail Error { text: "Playlist exceeds 1 MiB" } }
     let start: u64 = 0
     while text[start..].starts_with("\u{feff}") { start += 3 }
@@ -159,14 +156,14 @@ pub fn parse(text: str, base: Option<str>, source: str, name: str) -> Vec<radio.
     indices.sort()
     for index in indices {
         let .Some(value) = files.lookup(index) else { continue }
-        let url = if base is .Some(base_url) { stream_url(radio.platform.url_join(base_url, value)) } else { stream_url(value) }
+        let url = radio.url.join(base ?? "", value)
         if url.is_empty() || is_pls(url) { continue }
         let seen = for entry in entries {
             if entry.url == url { break true }
         } else { false }
         if seen { continue }
         let title = titles.lookup(index) ?? ""
-        entries.push(radio.model.custom(url, title, .Some(source.clone())))
+        entries.push(custom_station(url, title, .Some(source.clone()))?)
     }
     if entries.is_empty() {
         fail Error { text: "No supported streams found. PLS needs [playlist] and FileN=HTTP(S) entries; nested .pls/local media are not supported" }

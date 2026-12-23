@@ -1,0 +1,35 @@
+namespace radio.url
+
+priv fn is_absolute_http(value: str) -> bool {
+    (value.len() >= 7 && std.bytes.eq_ignore_ascii_case(value, 0, 7, "http://")) ||
+    (value.len() >= 8 && std.bytes.eq_ignore_ascii_case(value, 0, 8, "https://"))
+}
+
+priv fn parse_absolute(value: str) -> Option<http.Url> {
+    if !is_absolute_http(value) { return .None }
+    try { .Some(http.parse_url(value)?) } catch { http.BadUrl { .. } => .None }
+}
+
+priv fn resolve(base: http.Url, value: str) -> Option<http.Url> {
+    let parsed: Option<http.Url> = try http.resolve_location(base, value)
+    parsed
+}
+
+/// Resolves against an HTTP(S) base (the final response URL for remote playlists).
+/// Returns a canonical URL without its fragment, or an empty string on invalid input.
+pub fn join(base: str, value: str) -> str {
+    let absolute = is_absolute_http(value)
+    let initial = if absolute { value } else { base }
+    let .Some(parsed) = parse_absolute(initial) else { return "" }
+    // Parsing alone keeps dot segments; normalize the base before merging any reference.
+    let .Some(normalized) = resolve(parsed, initial) else { return "" }
+    if absolute { return http.url_text(normalized) }
+    let .Some(joined) = resolve(normalized, value) else { return "" }
+    http.url_text(joined)
+}
+
+/// Returns the lower-case host of an absolute HTTP(S) URL, or an empty string on invalid input.
+pub fn host(url: str) -> str {
+    let .Some(parsed) = parse_absolute(url) else { return "" }
+    move parsed.host
+}

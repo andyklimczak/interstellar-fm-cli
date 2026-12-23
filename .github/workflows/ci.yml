@@ -22,7 +22,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Install system and audio test dependencies
-        run: sudo apt-get update && sudo apt-get install -y clang libcurl4-openssl-dev mpv ffmpeg
+        run: sudo apt-get update && sudo apt-get install -y clang mpv ffmpeg
       - name: Install Blood
         shell: bash
         run: |

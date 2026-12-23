@@ -1,7 +1,7 @@
 namespace radio.model;
 
 test "library schema loads legacy defaults and retains first seen IDs" {
-    provide { std.sys.Host, radio.platform.Native } {
+    provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("radio-legacy-library")?
         defer { std.r#test.TempDir.close(move dir)? }
         let path = dir.join("library.json")?
@@ -48,18 +48,21 @@ test "library schema loads legacy defaults and retains first seen IDs" {
 }
 
 test "missing library defaults and corrupt or unsupported files stay untouched" {
-    provide { std.sys.Host, radio.platform.Native } {
+    provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("radio-bad-library")?
         defer { std.r#test.TempDir.close(move dir)? }
         let path = dir.join("library.json")?
         let absent = load_library(dir.path(), 30)?
         assert absent.volume == 70
         assert absent.favorites.is_empty()
+        let backup = dir.join("library.json.bak")?
+        std.sys.write_text(backup, "previous")?
         for text in ["broken", "{\"version\":2}", "{\"volume\":256}", "{} {}"] {
             std.sys.write_text(path, text)?
             let error = try { load_library(dir.path(), 30)?; "" } catch { Error { text } => text }
             assert !error.is_empty()
             assert std.sys.Fs.read_text(path)? == text
+            assert std.sys.Fs.read_text(backup)? == "previous"
         }
     }
 }

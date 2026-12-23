@@ -16,9 +16,10 @@ blood check
 blood lint blood/*.blood
 ```
 
-Application code lives in `blood/`. `blood/view.blood` uses Blood's `terminal` grid
-and diff encoder; the POSIX shim in `native/platform.c` still owns terminal I/O and
-libcurl bindings. Playback is handled by mpv via JSON IPC. See [Blood's agent skill](https://github.com/anomalyco/blood/blob/dev/skills/blood/SKILL.md) for the language workflow.
+Application code lives in `blood/`. The UI uses Blood's `terminal` package; directory,
+playlist, and HLS metadata requests use Blood's HTTP client. Playback is handled by
+mpv via JSON IPC. See [Blood's agent skill](https://github.com/anomalyco/blood/blob/dev/skills/blood/SKILL.md)
+for the language workflow.
 
 Tests use local fixtures and do not need public APIs or audio devices. To run the
 interactive integration checks:

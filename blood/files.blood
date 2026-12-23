@@ -1,0 +1,153 @@
+namespace radio.files;
+
+pub struct ReadResult {
+    pub data: str,
+    pub closed: bool,
+}
+
+priv fn stat_follow(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+}
+
+/// Tests the target of a symlink; a dangling link is absent.
+pub fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    (try stat_follow(path)).is_ok()
+}
+
+pub fn regular_file(path: str) -> bool needs { std.sys.Fs } {
+    try { stat_follow(path)?.kind is .File } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn ensure_dir(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.create_dir_mode(path, 0o700)?; true } catch {
+        std.sys.IoError { kind: .Exists, .. } => try { stat_follow(path)?.kind is .Dir } catch {
+            std.sys.IoError { .. } => false,
+        },
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Creates missing directories privately, accepting existing directories and symlinks to them.
+pub fn make_dir_all(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() || path.contains("\0") { return false }
+    for i in 1..path.len() {
+        if path.byte(i) == '/' && path.byte(i - 1) != '/' && !ensure_dir(path[0..i]) { return false }
+    }
+    ensure_dir(path)
+}
+
+pub fn env(name: str) -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var_bytes(name) is .Some(bytes) {
+        return .Some(std.bytes.Bytes.into_str_lossy(move bytes))
+    }
+    .None
+}
+
+/// Reads a regular file within the raw-byte limit. `closed` denotes I/O, size, or UTF-8 failure.
+pub fn read_file(path: str, max: u64) -> ReadResult needs { std.sys.Fs } {
+    try {
+        let bytes = std.sys.Fs.read_regular_bounded(path, max)?
+        ReadResult { data: std.bytes.Bytes.into_str(move bytes)?, closed: false }
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => ReadResult { data: "", closed: true },
+    }
+}
+
+/// Replaces malformed UTF-8 after enforcing the same raw-byte limit as `read_file`.
+pub fn read_file_lossy(path: str, max: u64) -> ReadResult needs { std.sys.Fs } {
+    try {
+        let bytes = std.sys.Fs.read_regular_bounded(path, max)?
+        ReadResult { data: std.bytes.Bytes.into_str_lossy(move bytes), closed: false }
+    } catch {
+        std.sys.IoError { .. } => ReadResult { data: "", closed: true },
+    }
+}
+
+/// Acquires a nonblocking exclusive lock on a regular file, without following a final symlink.
+/// The caller owns the descriptor; closing it releases the lock without unlinking the file.
+pub fn lock(path: str) -> std.os.Fd needs { std.os.Libc } fails { std.sys.IoError } {
+    let fd = try {
+        let flags = std.os.O_RDWR | std.os.O_CREAT | std.os.O_NONBLOCK | std.os.o_nofollow()
+        std.os.open(path, flags, 0o600)?
+    } catch { std.os.Errno { code } => fail std.sys.io_of(code, path) }
+    let error = try {
+        let meta = std.sys.stat_meta(fd.fstat()?)
+        if !(meta.kind is .File) { fail std.os.Errno { code: std.os.EINVAL } }
+        std.os.flock(fd, .ExclusiveNonBlocking)?
+        Option<i32>.None
+    } catch { std.os.Errno { code } => .Some(code) }
+    if error is .Some(code) {
+        std.os.close_quiet(move fd)
+        fail std.sys.io_of(code, path)
+    }
+    move fd
+}
+
+/// Uses a short parent path so the mpv socket fits in `sun_path` even with a long TMPDIR.
+pub fn temp_dir() -> str needs { std.os.Libc } fails { std.os.Errno } {
+    std.os.temp_dir("/tmp", "interstellarfm")?
+}
+
+/// Removes only the named leaf and then the empty directory, never traversing a final symlink.
+pub fn remove_temp(dir: str, leaf: str) -> bool needs { std.os.Libc } {
+    if dir.is_empty() || leaf.is_empty() || leaf == "." || leaf == ".." || leaf.contains("/") { return false }
+    try {
+        let fd = std.os.DirFd.open_dir_nofollow(dir)?
+        defer std.os.DirFd.close_quiet(move fd)
+        fd.unlink_at(leaf, 0) catch {
+            std.os.Errno { code } => if code != std.os.ENOENT { fail std.os.Errno { code } },
+        }
+        std.os.rmdir(dir)?
+        true
+    } catch { std.os.Errno { code } => code == std.os.ENOENT }
+}
+
+priv fn copy_previous(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let source = try { std.sys.Fs.open(path, .ReadNonBlockNoFollow)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return false,
+        error => fail error,
+    }
+    defer std.sys.Fs.close_quiet(move source)
+    if !(std.sys.Fs.stat_fd(source)?.kind is .File) { fail std.sys.io(.Invalid, path) }
+    let backup = std.sys.AtomicFile.create("$path.bak", 0o600)?
+    {
+        errdefer std.sys.AtomicFile.abort(move backup)
+        let bytes = std.bytes.Bytes.with_capacity(16_384)
+        while std.sys.Fs.read_some_max(source, mut bytes, 16_384)? > 0 {
+            backup.write_all(bytes.view_of())?
+            bytes.clear()
+        }
+    }
+    std.sys.AtomicFile.commit_durable(move backup, .Stable)?
+    true
+}
+
+/// Stages new bytes, durably preserves the previous regular file as `.bak`, then publishes.
+/// The caller holds the instance lock across the operation.
+pub fn save_atomic(path: str, text: str) -> bool needs { std.sys.Fs } {
+    try { save_with_backup(path, text)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn save_with_backup(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let target = std.path.OsPath.from_str(path)
+    let parent = match target.parent() {
+        .Some(bytes) => std.path.OsPath.from_bytes(bytes),
+        .None => std.path.OsPath.from_str(""),
+    }
+    let staged = std.sys.AtomicFile.create_os(target, 0o600)?
+    let (temp, fd) = std.sys.AtomicFile.into_parts(move staged)
+    {
+        errdefer { let _ = try std.sys.Fs.remove_os(temp) }
+        // Flush and close the new bytes before rotating the backup, as a write failure must not
+        // discard the prior backup. AtomicFile.commit_durable alone cannot order these steps.
+        {
+            errdefer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.write_all(fd, text)?
+            std.sys.Fs.sync(fd, .Stable)?
+        }
+        std.sys.Fs.close(move fd)?
+        if !copy_previous(path)? { std.sys.Fs.sync_dir_os(parent)? }
+        std.sys.Fs.rename_os(temp, target)?
+    }
+    std.sys.Fs.sync_dir_os(parent)?
+}

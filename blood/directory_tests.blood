@@ -60,7 +60,7 @@ test "Mirrors validates discovery labels, bounds additions, deduplicates and rot
 }
 
 test "search_stations preserves server order after filtering broken, invalid and duplicate stations" {
-    provide { radio.platform.Native } {
+    {
         let body = r#"[
             {"stationuuid":"wrong", "url":"https://example.com/broken", "lastcheckok":0},
             {"stationuuid":"z", "url":"https://example.com/z", "name":"first"},
@@ -80,7 +80,7 @@ test "search_stations preserves server order after filtering broken, invalid and
 }
 
 test "RadioStation.normalize handles null and unknown fields, URL fallback, locale and counts" {
-    provide { radio.platform.Native } {
+    {
         let body = r#"[
             {"stationuuid":"a", "url":"https://example.com/live", "url_resolved":"file:///tmp/bad", "countrycode":" de ", "country":"ignore", "bitrate":null, "votes":0, "clickcount":123, "extra":42},
             {"stationuuid":"b", "url":"https://example.com/original", "url_resolved":"https://example.com/resolved#fragment", "name":"\u001b[31mRadio\u001b[0m", "countrycode":"é", "votes":null},
@@ -106,7 +106,7 @@ test "RadioStation.normalize handles null and unknown fields, URL fallback, loca
 }
 
 test "refreshed_station takes the first usable station without filtering by lastcheckok" {
-    provide { radio.platform.Native } {
+    {
         let body = r#"[
             {"stationuuid":"a", "url":"file:///tmp/bad"},
             {"stationuuid":"b", "url":"https://example.com/live", "lastcheckok":0, "clickcount":0},
@@ -130,7 +130,7 @@ priv fn mock_listener() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoErr
     move listener
 }
 
-priv fn accept_request(mut d: Directory, listener: std.os.Fd) -> std.os.Fd needs { radio.platform.Native, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+priv fn accept_request(mut d: Directory, listener: std.os.Fd) -> std.os.Fd needs { radio.http.Transport, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
     let until = radio.platform.now_ms() + 3000
     while radio.platform.now_ms() < until {
         let _ = d.poll()
@@ -141,7 +141,7 @@ priv fn accept_request(mut d: Directory, listener: std.os.Fd) -> std.os.Fd needs
     fail std.sys.io(.TimedOut, "waiting for Radio Browser request")
 }
 
-priv fn request_headers(mut d: Directory, client: std.os.Fd) -> str needs { radio.platform.Native, std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+priv fn request_headers(mut d: Directory, client: std.os.Fd) -> str needs { radio.http.Transport, std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
     let until = radio.platform.now_ms() + 3000
     let bytes = std.bytes.Bytes.new()
     while radio.platform.now_ms() < until {
@@ -156,7 +156,7 @@ priv fn request_headers(mut d: Directory, client: std.os.Fd) -> str needs { radi
     fail std.sys.io(.TimedOut, "waiting for Radio Browser request headers")
 }
 
-priv fn mock_reply(mut d: Directory, listener: std.os.Fd, response: str) -> str needs { radio.platform.Native, std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+priv fn mock_reply(mut d: Directory, listener: std.os.Fd, response: str) -> str needs { radio.http.Transport, std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
     let client = accept_request(mut d, listener)?
     defer std.sys.Net.close_quiet(move client)
     let headers = request_headers(mut d, client)?
@@ -164,7 +164,7 @@ priv fn mock_reply(mut d: Directory, listener: std.os.Fd, response: str) -> str 
     headers
 }
 
-priv fn await_events(mut d: Directory) -> Vec<Event> needs { radio.platform.Native, std.sys.Clock } fails { std.sys.IoError } {
+priv fn await_events(mut d: Directory) -> Vec<Event> needs { radio.http.Transport, std.sys.Clock } fails { std.sys.IoError } {
     let until = radio.platform.now_ms() + 3000
     while radio.platform.now_ms() < until {
         let events = d.poll()
@@ -175,7 +175,11 @@ priv fn await_events(mut d: Directory) -> Vec<Event> needs { radio.platform.Nati
 }
 
 test "Directory.search fails over, remembers the working mirror, and honors Retry-After" {
-    provide { radio.platform.Native, std.sys.Net.Live, std.sys.Clock.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(radio.http.client_config()), radio.http.Live } {
+        let foreground = std.perf.thread_id()
+        scope {
+        let worker = fork { radio.http.worker(foreground) }
+        defer { radio.http.stop_workers(); std.tasks.Task.join_ok<()>(move worker) }
         let bad = mock_listener()?
         defer std.sys.Net.close_quiet(move bad)
         let good = mock_listener()?
@@ -205,11 +209,23 @@ test "Directory.search fails over, remembers the working mirror, and honors Retr
         let cooldown = d.poll()
         assert cooldown.len() == 1
         assert cooldown[0] is .SearchError(message) && message.contains("rate-limiting")
+        }
     }
 }
 
 test "Directory.poll progresses refresh and best-effort click while search is pending" {
-    provide { radio.platform.Native, std.sys.Net.Live, std.sys.Clock.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(radio.http.client_config()), radio.http.Live } {
+        let foreground = std.perf.thread_id()
+        scope {
+        let worker1 = fork { radio.http.worker(foreground) }
+        let worker2 = fork { radio.http.worker(foreground) }
+        let worker3 = fork { radio.http.worker(foreground) }
+        defer {
+            radio.http.stop_workers()
+            std.tasks.Task.join_ok<()>(move worker1)
+            std.tasks.Task.join_ok<()>(move worker2)
+            std.tasks.Task.join_ok<()>(move worker3)
+        }
         let listener = mock_listener()?
         defer std.sys.Net.close_quiet(move listener)
         let d = new(.Some("http://127.0.0.1:${std.sys.Net.local_port(listener)?}"))
@@ -257,11 +273,16 @@ test "Directory.poll progresses refresh and best-effort click while search is pe
         assert replacement_events.len() == 1
         assert replacement_events[0] is .SearchResult(stations) && stations.is_empty()
         assert d.clicks.is_empty()
+        }
     }
 }
 
 test "Directory.search defaults and clamps Retry-After seconds" {
-    provide { radio.platform.Native, std.sys.Net.Live, std.sys.Clock.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(radio.http.client_config()), radio.http.Live } {
+        let foreground = std.perf.thread_id()
+        scope {
+        let worker = fork { radio.http.worker(foreground) }
+        defer { radio.http.stop_workers(); std.tasks.Task.join_ok<()>(move worker) }
         let headers: Vec<str> = ["", "Retry-After: Wed, 21 Oct 2037 07:28:00 GMT\r\n", "Retry-After: 0\r\n", "Retry-After: 9999\r\n"]
         let expected: Vec<u64> = [30, 30, 1, 3600]
         for i in 0..headers.len() {
@@ -275,11 +296,16 @@ test "Directory.search defaults and clamps Retry-After seconds" {
             assert events.len() == 1
             assert events[0] is .SearchError(message) && message.contains("retry in ${expected[i]} seconds")
         }
+        }
     }
 }
 
 test "Directory searches after a single discovery, adding only valid mirrors" {
-    provide { radio.platform.Native, std.sys.Net.Live, std.sys.Clock.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(radio.http.client_config()), radio.http.Live } {
+        let foreground = std.perf.thread_id()
+        scope {
+        let worker = fork { radio.http.worker(foreground) }
+        defer { radio.http.stop_workers(); std.tasks.Task.join_ok<()>(move worker) }
         let listener = mock_listener()?
         defer std.sys.Net.close_quiet(move listener)
         let d = new(.None)
@@ -303,5 +329,6 @@ test "Directory searches after a single discovery, adding only valid mirrors" {
         let repeated = await_events(mut d)?
         assert repeated.len() == 1
         assert repeated[0] is .SearchResult(stations) && stations.is_empty()
+        }
     }
 }

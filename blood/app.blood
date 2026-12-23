@@ -53,25 +53,16 @@ pub fn App.make(move config: radio.config.Config, move keys: radio.input.Keymap,
     App { config, keys, library }
 }
 
-priv fn lower(text: str) -> str needs { radio.platform.Native } {
-    let result = ""
-    for c in text.chars() {
-        if c == 0x130 { result.push("i\u{307}") }
-        else { result.push(std.text.from_scalar(radio.platform.terminal_lower(c))) }
-    }
-    result
+priv fn matches_filter(s: radio.model.Station, filter: str) -> bool {
+    filter.is_empty() || std.text.lower("${s.name} ${s.country_label()} ${s.tags}").contains(filter)
 }
 
-priv fn matches_filter(s: radio.model.Station, filter: str) -> bool needs { radio.platform.Native } {
-    filter.is_empty() || lower("${s.name} ${s.country_label()} ${s.tags}").contains(filter)
-}
-
-priv fn App.visible(a: App) -> Vec<radio.model.Station> needs { radio.platform.Native } {
+priv fn App.visible(a: App) -> Vec<radio.model.Station> {
     let stations: Vec<radio.model.Station> = []
     if a.section == 2 {
         return a.results.clone()
     }
-    let filter = lower(a.filters[a.section])
+    let filter = std.text.lower(a.filters[a.section])
     if a.section == 0 {
         for station in a.library.favorites {
             if matches_filter(station, filter) { stations.push(station.clone()) }
@@ -84,11 +75,11 @@ priv fn App.visible(a: App) -> Vec<radio.model.Station> needs { radio.platform.N
     stations
 }
 
-priv fn App.selected(a: App) -> Option<radio.model.Station> needs { radio.platform.Native } {
+priv fn App.selected(a: App) -> Option<radio.model.Station> {
     a.visible().get_cloned(a.rows[a.section])
 }
 
-priv fn App.move_row(mut a: App, delta: i64) needs { radio.platform.Native } {
+priv fn App.move_row(mut a: App, delta: i64) {
     let index = a.section
     let current = a.rows[index]
     let count = a.visible().len()
@@ -97,7 +88,7 @@ priv fn App.move_row(mut a: App, delta: i64) needs { radio.platform.Native } {
     a.rows[index] = std.num.min(maximum, changed)
 }
 
-pub fn App.record(mut a: App, move station: radio.model.Station) needs { radio.platform.Native } {
+pub fn App.record(mut a: App, move station: radio.model.Station) needs { std.sys.Clock } {
     // Keep the History cursor on the same station, not the same index, when it moves to the top.
     let selected: Option<radio.model.Station> = if a.section == 1 { a.selected() } else { .None }
     a.library.record(move station, a.config.history_limit)
@@ -178,7 +169,7 @@ priv fn App.close_dialog(mut a: App) {
     a.modal_station = .None
 }
 
-priv fn App.toggle_favorite(mut a: App) needs { radio.platform.Native } {
+priv fn App.toggle_favorite(mut a: App) {
     let .Some(station) = a.selected() else { return }
     let name = station.name.clone()
     if a.library.is_saved(station) {
@@ -192,7 +183,7 @@ priv fn App.toggle_favorite(mut a: App) needs { radio.platform.Native } {
     a.move_row(0)
 }
 
-priv fn App.handle_preview(mut a: App, key: str) -> Effect needs { radio.platform.Native } {
+priv fn App.handle_preview(mut a: App, key: str) -> Effect {
     let cursor = a.import_cursor
     match key {
         "esc" => { a.close_dialog(); a.message = "" },
@@ -235,7 +226,7 @@ priv fn App.handle_preview(mut a: App, key: str) -> Effect needs { radio.platfor
     .None
 }
 
-priv fn App.handle_modal(mut a: App, key: str, now: u64) -> Effect needs { radio.platform.Native } {
+priv fn App.handle_modal(mut a: App, key: str, now: u64) -> Effect {
     let section = a.section
     match a.mode {
         "editing" => {
@@ -310,7 +301,7 @@ priv fn App.handle_modal(mut a: App, key: str, now: u64) -> Effect needs { radio
     .None
 }
 
-pub fn App.key(mut a: App, key: str, now: u64) -> Effect needs { radio.platform.Native } {
+pub fn App.key(mut a: App, key: str, now: u64) -> Effect {
     if key == "ctrl+c" { return .Quit }
     if a.mode != "normal" { return a.handle_modal(key, now) }
     let section = a.section
@@ -423,7 +414,7 @@ pub fn App.paste(mut a: App, text: str, now: u64) {
     }
 }
 
-pub fn App.view(mut a: App, height: u64) -> radio.view.View needs { radio.platform.Native } {
+pub fn App.view(mut a: App, height: u64) -> radio.view.View {
     let stations = a.visible()
     let saved_ids: Vec<radio.model.StationId> = []
     for station in a.library.favorites { saved_ids.push(station.id.clone()) }
@@ -477,9 +468,9 @@ priv fn test_app() -> App fails { radio.input.KeyError } {
 }
 
 test "tab focus navigation does not play a station" {
-    provide { radio.platform.Native } {
+    provide { std.sys.Random.Live } {
         let a = test_app()?
-        let station = radio.model.custom("https://example.org/live", "Station", .None)
+        let station = radio.model.custom("https://example.org/live", "Station", .None)?
         let _ = a.library.add(move station)
         let _ = a.key("tab", 1)
         assert a.tabs_focus
@@ -494,11 +485,11 @@ test "tab focus navigation does not play a station" {
 }
 
 test "filters keep History selection on the same station after replay" {
-    provide { radio.platform.Native } {
+    provide { std.sys.Host } {
         let a = test_app()?
-        let old = radio.model.custom("https://example.org/one", "Old radio", .None)
-        let other = radio.model.custom("https://example.org/two", "New radio", .None)
-        let hidden = radio.model.custom("https://example.org/three", "Other", .None)
+        let old = radio.model.custom("https://example.org/one", "Old radio", .None)?
+        let other = radio.model.custom("https://example.org/two", "New radio", .None)?
+        let hidden = radio.model.custom("https://example.org/three", "Other", .None)?
         a.record(move old.clone())
         a.record(move other)
         a.record(move hidden)
@@ -516,7 +507,7 @@ test "filters keep History selection on the same station after replay" {
 }
 
 test "typing in Search debounces results but Tab keeps the query" {
-    provide { radio.platform.Native } {
+    provide { std.sys.Host } {
         let a = test_app()?
         assert a.key("3", 100) is .Search
         let _ = a.key("/", 110)

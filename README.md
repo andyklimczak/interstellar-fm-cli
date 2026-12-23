@@ -31,11 +31,11 @@ Captured from the running app with public stations in an isolated demo library.
 ## Install and run
 
 On **Linux**, install [Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19)
-and make sure `blood` is on your `PATH`. Building also requires Clang 16+ and libcurl
-headers. To play audio, install [mpv](https://mpv.io/). On Debian/Ubuntu:
+and make sure `blood` is on your `PATH`. The Blood toolchain uses Clang 16+ to build
+native executables. To play audio, install [mpv](https://mpv.io/). On Debian/Ubuntu:
 
 ```bash
-sudo apt install clang libcurl4-openssl-dev mpv
+sudo apt install clang mpv
 ```
 
 From the repository root, build and install the native executable into `~/.local/bin`
@@ -61,9 +61,13 @@ fish_add_path "$HOME/.local/bin"
 alias --save ifm interstellarfm-cli
 ```
 
-Launch with **`ifm`** or `interstellarfm-cli`. The installed binary needs the libcurl
-shared library and `mpv` on your `PATH`; it does not need Blood or Clang. To run from
-the checkout without installing, use `blood run` or `./target/interstellarfm-cli`.
+Launch with **`ifm`** or `interstellarfm-cli`. Playback needs `mpv` on your `PATH`;
+the installed binary does not need Blood or Clang. To run from the checkout without
+installing, use `blood run` or `./target/interstellarfm-cli`.
+
+**HTTPS notice:** The CLI uses Blood 0.0.19's HTTP client for directory requests,
+remote playlists, and HLS metadata. Blood labels its TLS implementation pre-alpha
+and unaudited. mpv still handles audio streaming independently.
 
 ## Controls
 

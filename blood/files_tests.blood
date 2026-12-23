@@ -1,0 +1,124 @@
+namespace radio.files;
+
+test "files reads bound raw bytes and follow only usable paths" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("radio-files-read")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let file = dir.join("list.pls")?
+        let link = dir.join("link.pls")?
+        let dangling = dir.join("dangling.pls")?
+        std.sys.Fs.write(file, ['a', 0xff, 'b'])?
+        std.sys.Fs.symlink(file, link)?
+        std.sys.Fs.symlink(dir.join("missing")?, dangling)?
+        assert path_exists(link) && regular_file(link)
+        assert !path_exists(dangling) && !regular_file(dangling)
+        assert path_exists(dir.path()) && !regular_file(dir.path())
+        assert read_file(dir.path(), 3).closed
+        assert read_file(link, 3).closed
+        let lossy = read_file_lossy(link, 3)
+        assert !lossy.closed && lossy.data == "a\u{fffd}b"
+        assert read_file_lossy(link, 2).closed
+        let empty = dir.join("empty")?
+        std.sys.write_text(empty, "")?
+        assert !read_file(empty, 0).closed
+        assert read_file(file, 0).closed
+    }
+}
+
+test "files make_dir_all creates private parents and rejects non-directory targets" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("radio-files-mkdir")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let parent = dir.join("parent")?
+        let child = std.path.join(parent, "child")
+        let link = dir.join("link")?
+        assert make_dir_all(child) && make_dir_all(child)
+        assert (std.sys.Fs.stat(parent)?.mode & 0o077) == 0
+        assert (std.sys.Fs.stat(child)?.mode & 0o077) == 0
+        std.sys.Fs.symlink(child, link)?
+        assert make_dir_all(link)
+        std.sys.write_text(std.path.join(child, "file"), "")?
+        assert !make_dir_all(std.path.join(link, "file"))
+        assert !make_dir_all("")
+    }
+}
+
+test "files lock owns its descriptor, rejects links, and does not wait" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("radio-files-lock")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let path = dir.join("instance.lock")?
+        {
+            let fd = lock(path)?
+            defer std.os.close_quiet(move fd)
+            let blocked = try {
+                let extra = lock(path)?
+                std.os.close_quiet(move extra)
+                false
+            } catch { std.sys.IoError { kind, .. } => kind is .WouldBlock }
+            assert blocked
+        }
+        let next = lock(path)?
+        defer std.os.close_quiet(move next)
+        assert (std.sys.Fs.stat(path)?.mode & 0o077) == 0
+        let alias = dir.join("alias")?
+        std.sys.Fs.symlink(path, alias)?
+        for bad in [alias, dir.path()] {
+            let rejected = try {
+                let fd = lock(bad)?
+                std.os.close_quiet(move fd)
+                false
+            } catch { std.sys.IoError { kind, .. } => !(kind is .WouldBlock) }
+            assert rejected
+        }
+    }
+}
+
+test "files save_atomic preserves previous bytes and cleans failed staging files" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("radio-files-save")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let path = dir.join("library.json")?
+        let backup = dir.join("library.json.bak")?
+        assert save_atomic(path, "first")
+        assert !path_exists(backup)
+        assert save_atomic(path, "second")
+        assert read_file(path, 6).data == "second" && read_file(path, 5).closed
+        assert read_file(backup, 5).data == "first"
+        assert (std.sys.Fs.stat(path)?.mode & 0o077) == 0
+        assert (std.sys.Fs.stat(backup)?.mode & 0o077) == 0
+        std.sys.Fs.remove(backup)?
+        std.sys.Fs.create_dir(backup)?
+        assert !save_atomic(path, "refused")
+        assert read_file(path, 6).data == "second"
+        assert std.sys.Fs.stat(backup)?.kind is .Dir
+        assert std.sys.Fs.list(dir.path())?.len() == 2
+        let alias = dir.join("alias")?
+        std.sys.Fs.symlink(path, alias)?
+        assert !save_atomic(alias, "refused")
+        assert std.sys.Fs.stat(alias)?.kind is .Symlink
+        assert read_file(path, 6).data == "second"
+        assert std.sys.Fs.list(dir.path())?.len() == 3
+    }
+}
+
+test "files remove_temp deletes only the named leaf and never follows a directory symlink" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = temp_dir()?
+        assert dir.starts_with("/tmp/")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let path = std.path.join(dir, "socket")
+        let nested = std.path.join(dir, "unrelated")
+        std.sys.write_text(path, "fixture")?
+        std.sys.Fs.create_dir(nested)?
+        let alias = std.path.join(nested, "alias")
+        std.sys.Fs.symlink(dir, alias)?
+        assert !remove_temp(alias, "socket")
+        assert regular_file(path)
+        assert !remove_temp(dir, "socket")
+        assert !path_exists(path) && path_exists(nested)
+        std.sys.Fs.remove_tree(nested)?
+        assert remove_temp(dir, "socket")
+        assert !path_exists(dir)
+    }
+}

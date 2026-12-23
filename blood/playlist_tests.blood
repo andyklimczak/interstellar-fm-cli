@@ -1,7 +1,7 @@
 namespace radio.playlist;
 
 test "PLS parses BOM, mixed case, titles, and sparse numeric indices" {
-    provide { radio.platform.Native } {
+    provide { std.sys.Random.Live } {
         let text = "\u{feff}[PlAyLiSt]\r\nTitle12=Jazz\r\nFile12=https://example.com/jazz\r\nFile2=https://example.com/live\r\nFile19=https://example.com/live#other\r\n[other]\r\nFile1=https://example.com/ignore"
         let entries = parse(text, .None, "radio.pls", "Ignored for multiple entries")?
         assert entries.len() == 2
@@ -13,7 +13,7 @@ test "PLS parses BOM, mixed case, titles, and sparse numeric indices" {
 }
 
 test "PLS relative streams require a remote base and nested playlists are rejected" {
-    provide { radio.platform.Native } {
+    provide { std.sys.Random.Live } {
         let text = "[playlist]\nFile1=../live\nFile2=file:///etc/passwd\nFile3=https://example.com/more.PLS?token=1"
         let rejected = try { parse(text, .None, "local.pls", "")?; false } catch { Error { .. } => true }
         assert rejected
@@ -28,7 +28,7 @@ test "PLS relative streams require a remote base and nested playlists are reject
 }
 
 test "PLS rejects excessive entries and files larger than 1 MiB" {
-    provide { radio.platform.Native } {
+    provide { std.sys.Random.Live } {
         let text = "[playlist]\n"
         for index in 1..502 { text.push("File$index=https://example.com/radio\n") }
         let excessive = try { parse(text, .None, "radio.pls", "")?; "" } catch { Error { text } => text }
@@ -41,7 +41,7 @@ test "PLS rejects excessive entries and files larger than 1 MiB" {
 }
 
 test "direct station import does not contact its host and cancellation is idempotent" {
-    provide { radio.platform.Native } {
+    provide { std.sys.Host, radio.http.Offline } {
         let import = begin(" https://not-a-real-host.invalid/live#ignored ", "Offline")
         assert import.poll()
         let entries = import.finish()?
@@ -58,7 +58,7 @@ test "direct station import does not contact its host and cancellation is idempo
 }
 
 test "local PLS import is self contained and keeps its source path" {
-    provide { std.sys.Host, radio.platform.Native } {
+    provide { std.sys.Host, radio.http.Offline } {
         let dir = std.r#test.TempDir.with_prefix("radio-playlist")?
         defer { std.r#test.TempDir.close(move dir)? }
         let path = dir.join("radio.PLS")?
@@ -73,7 +73,7 @@ test "local PLS import is self contained and keeps its source path" {
 }
 
 test "local PLS replaces malformed UTF-8 without discarding valid streams" {
-    provide { std.sys.Host, radio.platform.Native } {
+    provide { std.sys.Host, radio.http.Offline } {
         let dir = std.r#test.TempDir.with_prefix("radio-playlist-lossy")?
         defer { std.r#test.TempDir.close(move dir)? }
         let path = dir.join("radio.pls")?
@@ -91,7 +91,7 @@ test "local PLS replaces malformed UTF-8 without discarding valid streams" {
 }
 
 priv fn respond(import: Import, listener: std.os.Fd, response: str, deadline: u64)
-    needs { radio.platform.Native, std.sys.Clock, std.sys.Net } fails { std.sys.IoError, Error } {
+    needs { radio.http.Transport, std.sys.Clock, std.sys.Net } fails { std.sys.IoError, Error } {
     while radio.platform.now_ms() < deadline {
         if import.poll() { fail Error { text: "Import finished before the fixture answered" } }
         let accepted: Option<std.os.Fd> = try { .Some(std.sys.Net.accept_nonblocking(listener)?) } catch {
@@ -120,7 +120,11 @@ priv fn respond(import: Import, listener: std.os.Fd, response: str, deadline: u6
 }
 
 test "remote PLS resolves relative entries against the final redirect URL" {
-    provide { std.sys.Host, radio.platform.Native } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(radio.http.client_config()), radio.http.Live } {
+        let foreground = std.perf.thread_id()
+        scope {
+        let worker = fork { radio.http.worker(foreground) }
+        defer { radio.http.stop_workers(); std.tasks.Task.join_ok<()>(move worker) }
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
         defer { std.sys.Net.close(move listener)? }
         std.sys.Net.set_nonblocking(listener, true)?
@@ -140,5 +144,6 @@ test "remote PLS resolves relative entries against the final redirect URL" {
         assert entries[0].name == "From redirect"
         assert entries[0].url == "$host/live"
         assert entries[0].playlist_source == Option<str>.Some("$host/redirect.pls")
+        }
     }
 }

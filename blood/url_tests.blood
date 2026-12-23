@@ -1,0 +1,47 @@
+namespace radio.url;
+
+test "url.join normalizes absolute HTTP URLs without decoding the path or query" {
+    assert join("", "HTTPS://EXAMPLE.com:443/a/../live%2fmain?a=%26%3D+b&x[]=1#anchor") ==
+        "https://example.com/live%2fmain?a=%26%3D+b&x[]=1"
+    assert join("invalid base", "HtTp://EXAMPLE.com:80") == "http://example.com/"
+    assert join("", "https://example.com:80?") == "https://example.com:80/?"
+    assert join("", "https://example.com/path/%2E%2e/live") == "https://example.com/path/%2E%2e/live"
+}
+
+test "url.join resolves network, path, query and fragment references against a final URL" {
+    let final_url = "https://EXAMPLE.com:443/radio/final/list.pls?old=1#base"
+    assert join(final_url, "../live?a=%26%3D+b#anchor") == "https://example.com/radio/live?a=%26%3D+b"
+    assert join(final_url, "//Other.example:443/player") == "https://other.example/player"
+    assert join(final_url, "/live//main") == "https://example.com/live//main"
+    assert join(final_url, "?token=%252f#ignore") == "https://example.com/radio/final/list.pls?token=%252f"
+    assert join(final_url, "?#ignore") == "https://example.com/radio/final/list.pls?"
+    assert join(final_url, "#ignore") == "https://example.com/radio/final/list.pls?old=1"
+    assert join("https://example.com/a/b/..", "live") == "https://example.com/a/live"
+}
+
+test "url.host extracts a lower-case host without its port and keeps IPv6 brackets" {
+    assert host("http://EXAMPLE.com:8000/live") == "example.com"
+    assert host("HTTPS://[2001:DB8::1]:8443/live#tune") == "[2001:db8::1]"
+    assert join("http://[2001:DB8::1]:8000/list.pls", "live") == "http://[2001:db8::1]:8000/live"
+    assert join("", "https://[::1]:443/live") == "https://[::1]/live"
+}
+
+test "url.join and url.host reject unsupported schemes and unsafe or malformed URLs" {
+    let base = "https://example.com/radio/final.pls"
+    for invalid in ["ftp://example.com/nope", "mailto:radio@example.com", "http:relative", "file:///tmp/not-http",
+                    "https:///no-host", "https://:443/live", "https://example.com:65536/live", "https://[::bad/live",
+                    "https://user:pass@example.com/live", "https://@example.com/live", "https://example.com:0/live",
+                    " https://example.com/live", "https://bad host/live", "https://example.com/a b",
+                    "https://example.com/live#bad\r\n", "https://example.com/live\0tail", "https://example.com\\@host/live",
+                    "https://example.com/%ZZ", "https://example.com%2fother.example/live"] {
+        assert host(invalid) == ""
+        assert join(base, invalid) == ""
+    }
+    assert join(base, "") == ""
+    assert join(base, "//") == ""
+    assert join(base, "//bad host/live") == ""
+    assert join(base, "a b") == ""
+    assert join(base, "\\\\other.example/live") == ""
+    assert join("", "relative") == ""
+    assert join("ftp://example.com/dir/list.pls", "relative") == ""
+}

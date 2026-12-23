@@ -19,22 +19,22 @@ pub fn defaults() -> Config {
     Config {}
 }
 
-pub fn load(path: str) -> Config needs { radio.platform.Native } fails { Error } {
-    if !radio.platform.path_exists(path) { return defaults() }
-    let file = radio.platform.read_file(path, std.u64.MAX)
+pub fn load(path: str) -> Config needs { std.sys.Fs } fails { Error } {
+    if !radio.files.path_exists(path) { return defaults() }
+    let file = radio.files.read_file(path, std.u64.MAX)
     if file.closed { fail Error { text: "Cannot read $path" } }
     parse(file.data, path)?
 }
 
-pub fn user_dir(variable: str, fallback: str) -> str needs { radio.platform.Native } fails { Error } {
-    if radio.platform.env(variable) is .Some(base) { return std.path.join(base, "interstellarfm-cli") }
-    let .Some(home) = radio.platform.env("HOME") else {
+pub fn user_dir(variable: str, fallback: str) -> str needs { std.sys.Env } fails { Error } {
+    if radio.files.env(variable) is .Some(base) { return std.path.join(base, "interstellarfm-cli") }
+    let .Some(home) = radio.files.env("HOME") else {
         fail Error { text: "Set HOME or an XDG directory variable" }
     }
     std.path.join(std.path.join(home, fallback), "interstellarfm-cli")
 }
 
-priv fn parse(text: str, path: str) -> Config needs { radio.platform.Native } fails { Error } {
+priv fn parse(text: str, path: str) -> Config fails { Error } {
     let value = toml.parse_with(text, toml.Spec.V1_0) catch {
         toml.Error { line, col, msg, .. } => {
             fail Error { text: "Invalid config: $path:$line:$col: $msg" }
@@ -65,8 +65,8 @@ priv fn parse(text: str, path: str) -> Config needs { radio.platform.Native } fa
         fail Error { text: "debounce_ms must be 50–5000" }
     }
     if config.api_base is .Some(base) {
-        let url = radio.platform.url_join("", base)
-        if !url.starts_with("https://") || radio.platform.url_host(url).is_empty() {
+        let url = radio.url.join("", base)
+        if !url.starts_with("https://") {
             fail Error { text: "api_base must use HTTPS" }
         }
     }

@@ -60,7 +60,7 @@ priv struct Mirrors {
     priv cooldown_until: u64 = 0,
 }
 
-pub fn new(api_base: Option<str>) -> Directory needs { radio.platform.Native } {
+pub fn new(api_base: Option<str>) -> Directory needs { std.sys.Clock } {
     if api_base is .Some(base) {
         return Directory { mirrors: Mirrors { hosts: [base.clone()] }, needs_discovery: false }
     }
@@ -70,12 +70,12 @@ pub fn new(api_base: Option<str>) -> Directory needs { radio.platform.Native } {
     Directory { mirrors: Mirrors { hosts }, needs_discovery: true }
 }
 
-pub fn Directory.search(mut d: Directory, query: str, sort: Sort, reversed: bool) -> () needs { radio.platform.Native } {
+pub fn Directory.search(mut d: Directory, query: str, sort: Sort, reversed: bool) needs { radio.http.Transport } {
     d.cancel_search()
     d.search_request = .Some(request(search_path(query, sort, reversed)))
 }
 
-pub fn Directory.refresh(mut d: Directory, id: str) -> () needs { radio.platform.Native } {
+pub fn Directory.refresh(mut d: Directory, id: str) needs { radio.http.Transport } {
     d.cancel_refresh()
     let canonical = station_uuid(id)
     d.refresh_request = if canonical.is_empty() {
@@ -90,23 +90,23 @@ pub fn Directory.click(mut d: Directory, id: str) {
     if !canonical.is_empty() { d.clicks.push(request("json/url/$canonical")) }
 }
 
-pub fn Directory.cancel_search(mut d: Directory) -> () needs { radio.platform.Native } {
+pub fn Directory.cancel_search(mut d: Directory) needs { radio.http.Transport } {
     if std.mem.take(mut d.discovery) is .Some(active) { active.close() }
     if std.mem.take(mut d.search_request) is .Some(active) { active.close() }
 }
 
-pub fn Directory.cancel_refresh(mut d: Directory) -> () needs { radio.platform.Native } {
+pub fn Directory.cancel_refresh(mut d: Directory) needs { radio.http.Transport } {
     if std.mem.take(mut d.refresh_request) is .Some(.Request(active)) { active.close() }
 }
 
-pub fn Directory.stop(mut d: Directory) -> () needs { radio.platform.Native } {
+pub fn Directory.stop(mut d: Directory) needs { radio.http.Transport } {
     d.cancel_search()
     d.cancel_refresh()
     for active in mut d.clicks { active.close() }
     d.clicks.clear()
 }
 
-pub fn Directory.poll(mut d: Directory) -> Vec<Event> needs { radio.platform.Native } {
+pub fn Directory.poll(mut d: Directory) -> Vec<Event> needs { radio.http.Transport } {
     let events: Vec<Event> = []
     if d.search_request.is_some() && d.poll_discovery() {
         if std.mem.take(mut d.search_request) is .Some(active) {
@@ -142,7 +142,7 @@ pub fn Directory.poll(mut d: Directory) -> Vec<Event> needs { radio.platform.Nat
     events
 }
 
-priv fn Directory.poll_discovery(mut d: Directory) -> bool needs { radio.platform.Native } {
+priv fn Directory.poll_discovery(mut d: Directory) -> bool needs { radio.http.Transport } {
     if !d.needs_discovery { return true }
     let active = std.mem.take(mut d.discovery) ?? request("json/servers")
     match active.tick<Vec<Server>>(mut d.mirrors, DISCOVERY_BUDGET_MS) {
@@ -165,7 +165,7 @@ priv struct Request {
     priv path: str,
     priv hosts: Vec<str> = [],
     priv next_host: u64 = 0,
-    priv handle: u64 = 0,
+    priv handle: Option<radio.http.Request> = .None,
     priv deadline: u64 = 0,
     priv last_error: str = "No API mirrors configured",
 }
@@ -177,14 +177,11 @@ priv const DISCOVERY_BUDGET_MS: u64 = 4000
 
 priv fn request(move path: str) -> Request { Request { path } }
 
-priv fn Request.close(mut r: Request) -> () needs { radio.platform.Native } {
-    if r.handle != 0 {
-        radio.platform.http_close(r.handle)
-        r.handle = 0
-    }
+priv fn Request.close(mut r: Request) needs { radio.http.Transport } {
+    if std.mem.take(mut r.handle) is .Some(active) { active.cancel() }
 }
 
-priv fn Request.tick<T: std.Json>(mut r: Request, mut mirrors: Mirrors, budget_ms: u64) -> Step<T> needs { radio.platform.Native } {
+priv fn Request.tick<T: std.Json>(mut r: Request, mut mirrors: Mirrors, budget_ms: u64) -> Step<T> needs { radio.http.Transport } {
     let now = radio.platform.now_ms()
     if r.deadline == 0 {
         if now < mirrors.cooldown_until {
@@ -200,19 +197,20 @@ priv fn Request.tick<T: std.Json>(mut r: Request, mut mirrors: Mirrors, budget_m
             r.close()
             return .Error("Radio Browser request timed out; press r to retry")
         }
-        if r.handle == 0 {
+        if r.handle.is_none() {
             if r.next_host >= r.hosts.len() { return .Error(unavailable(r.last_error)) }
             let url = request_url(r.hosts[r.next_host], r.path)
             r.next_host += 1
-            r.handle = radio.platform.http_start(url, MAX_BYTES, std.num.min(ATTEMPT_TIMEOUT_MS, r.deadline - now))
-            if r.handle == 0 {
+            r.handle = radio.http.start(url, MAX_BYTES, std.num.min(ATTEMPT_TIMEOUT_MS, r.deadline - now))
+            if r.handle.is_none() {
                 r.last_error = "Could not start HTTP request"
                 continue
             }
         }
-        if !radio.platform.http_ready(r.handle) { return .Pending }
-        let response = radio.platform.http_result(r.handle)
-        r.close()
+        if r.handle is .Some(active) && !active.ready() { return .Pending }
+        let handle = std.mem.take(mut r.handle)
+        let .Some(active) = move handle else { return .Error(unavailable(r.last_error)) }
+        let response = active.finish()
         if response.status == 429 {
             let seconds = std.num.clamp(response.retry_after, 1, 3600)
             mirrors.cooldown_until = radio.platform.now_ms() + seconds * 1000
@@ -345,7 +343,7 @@ priv struct RadioStation {
     priv lastcheckok: Option<i32> = .None,
 }
 
-priv fn RadioStation.normalize(move s: RadioStation) -> Option<radio.model.Station> needs { radio.platform.Native } {
+priv fn RadioStation.normalize(move s: RadioStation) -> Option<radio.model.Station> {
     let id = s.stationuuid ?? ""
     if id.is_empty() { return .None }
     let url = radio.playlist.stream_url(s.url_resolved ?? "")
@@ -372,7 +370,7 @@ priv fn RadioStation.normalize(move s: RadioStation) -> Option<radio.model.Stati
     })
 }
 
-priv fn search_stations(move payload: Vec<RadioStation>) -> Vec<radio.model.Station> needs { radio.platform.Native } {
+priv fn search_stations(move payload: Vec<RadioStation>) -> Vec<radio.model.Station> {
     let stations: Vec<radio.model.Station> = []
     for s in move payload {
         if (s.lastcheckok ?? 1) == 1 {
@@ -401,7 +399,7 @@ priv fn search_stations(move payload: Vec<RadioStation>) -> Vec<radio.model.Stat
     result
 }
 
-priv fn refreshed_station(move payload: Vec<RadioStation>) -> Option<radio.model.Station> needs { radio.platform.Native } {
+priv fn refreshed_station(move payload: Vec<RadioStation>) -> Option<radio.model.Station> {
     for s in move payload {
         if s.normalize() is .Some(station) { return .Some(station) }
     }

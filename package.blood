@@ -4,17 +4,16 @@ Package {
     src: "blood"
     toolchain: "0.0.19"
     deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
         // v0.0.19 declares these for the package's host; we only call its pure grid and encoder.
         Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true },
         Dep { name: "toml", source: .Blood, caps: [] },
     ]
-    ffi: Ffi {
-        symbols: ["radio_platform_*"]
-        common: Link {
-            c_sources: ["native/platform.c"]
-            c_flags: ["-std=c11", "-Wall", "-Wextra", "-pthread"]
-            libs: ["curl"]
-            ld_flags: ["-pthread"]
-        }
-    }
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] },
+        Grant { via: ["http", "tls"], caps: [.Fs] },
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] },
+    ]
+    // std.os.Libc needs FFI authority for POSIX operations; this package links no C sources.
+    ffi: Ffi { symbols: [] }
 }

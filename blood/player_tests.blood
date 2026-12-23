@@ -1,11 +1,11 @@
 namespace radio.player
 
 test "missing mpv returns an actionable startup error and resets the player" {
-    provide { radio.platform.Native } {
+    provide { radio.http.Offline, std.sys.SystemProcess, std.os.Libc, std.sys.Clock.Live } {
         let player = new()
+        defer Player.close(move player)
         let error = player.start("/no/such/mpv", "https://example.com/live", 70, false, "bands")
         assert error.contains("Install mpv")
         assert player.poll().is_empty()
-        player.stop()
     }
 }
