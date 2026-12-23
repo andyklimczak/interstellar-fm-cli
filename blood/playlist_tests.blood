@@ -1,0 +1,144 @@
+namespace radio.playlist;
+
+test "PLS parses BOM, mixed case, titles, and sparse numeric indices" {
+    provide { radio.platform.Native } {
+        let text = "\u{feff}[PlAyLiSt]\r\nTitle12=Jazz\r\nFile12=https://example.com/jazz\r\nFile2=https://example.com/live\r\nFile19=https://example.com/live#other\r\n[other]\r\nFile1=https://example.com/ignore"
+        let entries = parse(text, .None, "radio.pls", "Ignored for multiple entries")?
+        assert entries.len() == 2
+        assert entries[0].url == "https://example.com/live"
+        assert entries[0].name == "example.com"
+        assert entries[1].name == "Jazz"
+        assert entries[1].playlist_source == Option<str>.Some("radio.pls")
+    }
+}
+
+test "PLS relative streams require a remote base and nested playlists are rejected" {
+    provide { radio.platform.Native } {
+        let text = "[playlist]\nFile1=../live\nFile2=file:///etc/passwd\nFile3=https://example.com/more.PLS?token=1"
+        let rejected = try { parse(text, .None, "local.pls", "")?; false } catch { Error { .. } => true }
+        assert rejected
+        let entries = parse(text, .Some("https://example.com/radio/final.pls"), "redirect.pls", " My radio ")?
+        assert entries.len() == 1
+        assert entries[0].url == "https://example.com/live"
+        assert entries[0].name == "My radio"
+        assert entries[0].playlist_source == Option<str>.Some("redirect.pls")
+        assert !is_pls("https://example.pls?source=/radio.pls")
+        assert is_pls("https://example.com/radio.PLS?token=1#ignored")
+    }
+}
+
+test "PLS rejects excessive entries and files larger than 1 MiB" {
+    provide { radio.platform.Native } {
+        let text = "[playlist]\n"
+        for index in 1..502 { text.push("File$index=https://example.com/radio\n") }
+        let excessive = try { parse(text, .None, "radio.pls", "")?; "" } catch { Error { text } => text }
+        assert excessive == "Playlist exceeds 500 entries"
+        let bytes = std.bytes.Bytes.zeroed(1048577)
+        let text = bytes.to_str()?
+        let too_large = try { parse(text, .None, "radio.pls", "")?; "" } catch { Error { text } => text }
+        assert too_large == "Playlist exceeds 1 MiB"
+    }
+}
+
+test "direct station import does not contact its host and cancellation is idempotent" {
+    provide { radio.platform.Native } {
+        let import = begin(" https://not-a-real-host.invalid/live#ignored ", "Offline")
+        assert import.poll()
+        let entries = import.finish()?
+        assert entries.len() == 1
+        assert entries[0].name == "Offline"
+        assert entries[0].url == "https://not-a-real-host.invalid/live"
+        assert entries[0].playlist_source.is_none()
+        let cancelled = begin("https://not-a-real-host.invalid/another", "")
+        cancelled.cancel()
+        cancelled.cancel()
+        let rejected = try { cancelled.finish()?; false } catch { Error { .. } => true }
+        assert rejected
+    }
+}
+
+test "local PLS import is self contained and keeps its source path" {
+    provide { std.sys.Host, radio.platform.Native } {
+        let dir = std.r#test.TempDir.with_prefix("radio-playlist")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let path = dir.join("radio.PLS")?
+        std.sys.write_text(path, "[playlist]\nFile1=https://example.com/live")?
+        let import = begin(path, "")
+        assert import.poll()
+        let entries = import.finish()?
+        assert entries.len() == 1
+        assert entries[0].url == "https://example.com/live"
+        assert entries[0].playlist_source == Option<str>.Some(path)
+    }
+}
+
+test "local PLS replaces malformed UTF-8 without discarding valid streams" {
+    provide { std.sys.Host, radio.platform.Native } {
+        let dir = std.r#test.TempDir.with_prefix("radio-playlist-lossy")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let path = dir.join("radio.pls")?
+        let text = std.bytes.Bytes.new()
+        text.push_str("[playlist]\nFile1=https://example.com/live\nTitle1=Jazz ")
+        text.push_byte(255)
+        text.push_str(" Show\n")
+        std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move text))?
+        let import = begin(path, "")
+        let entries = import.finish()?
+        assert entries.len() == 1
+        assert entries[0].url == "https://example.com/live"
+        assert entries[0].name == "Jazz � Show"
+    }
+}
+
+priv fn respond(import: Import, listener: std.os.Fd, response: str, deadline: u64)
+    needs { radio.platform.Native, std.sys.Clock, std.sys.Net } fails { std.sys.IoError, Error } {
+    while radio.platform.now_ms() < deadline {
+        if import.poll() { fail Error { text: "Import finished before the fixture answered" } }
+        let accepted: Option<std.os.Fd> = try { .Some(std.sys.Net.accept_nonblocking(listener)?) } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => .None,
+            _ => ?,
+        }
+        if move accepted is .Some(peer) {
+            defer { std.sys.Net.close(move peer)? }
+            let request = std.bytes.Bytes.new()
+            while radio.platform.now_ms() < deadline {
+                if import.poll() { fail Error { text: "Import finished before the fixture answered" } }
+                std.sys.Net.recv_upto(peer, mut request, 4096) catch {
+                    std.sys.IoError { kind: .WouldBlock, .. } => 0,
+                    _ => ?,
+                }
+                if (request.to_str() ?? "").contains("\r\n\r\n") {
+                    std.sys.Net.send(peer, response)?
+                    return
+                }
+                std.sys.Clock.sleep(std.time.millis(1))
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    fail Error { text: "Playlist request did not reach the fixture" }
+}
+
+test "remote PLS resolves relative entries against the final redirect URL" {
+    provide { std.sys.Host, radio.platform.Native } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer { std.sys.Net.close(move listener)? }
+        std.sys.Net.set_nonblocking(listener, true)?
+        let port = std.sys.Net.local_port(listener)?
+        let host = "http://127.0.0.1:$port"
+        let import = begin("$host/redirect.pls", "")
+        defer { import.cancel() }
+        let deadline = radio.platform.now_ms() + 3000
+        respond(import, listener, "HTTP/1.1 302 Found\r\nLocation: /radio/final.pls\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", deadline)?
+        let body = "[playlist]\nFile9=../live\nTitle9=From redirect"
+        respond(import, listener, "HTTP/1.1 200 OK\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body", deadline)?
+        while !import.poll() && radio.platform.now_ms() < deadline {
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+        let entries = import.finish()?
+        assert entries.len() == 1
+        assert entries[0].name == "From redirect"
+        assert entries[0].url == "$host/live"
+        assert entries[0].playlist_source == Option<str>.Some("$host/redirect.pls")
+    }
+}

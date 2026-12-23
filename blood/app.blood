@@ -1,0 +1,536 @@
+namespace radio
+
+pub enum Effect {
+    None
+    Quit
+    Search
+    CancelImport
+    Import
+    Play(radio.model.Station)
+    Pause
+    Stop
+    Volume
+    Mute
+}
+
+pub struct App {
+    config: radio.config.Config
+    keys: radio.input.Keymap
+    library: radio.model.Library
+    section: u64 = 0
+    rows: Vec<u64> = [0, 0, 0]
+    offsets: Vec<u64> = [0, 0, 0]
+    tabs_focus: bool = false
+    query: str = ""
+    filters: Vec<str> = ["", ""]
+    results: Vec<radio.model.Station> = []
+    sort: radio.directory.Sort = .Votes
+    reversed: bool = false
+    searching: bool = false
+    loaded: bool = false
+    search_due: u64 = 0
+    last_g: Option<u64> = .None
+    mode: str = "normal"
+    help_scroll: u64 = 0
+    modal_station: Option<radio.model.Station> = .None
+    source: str = ""
+    name: str = ""
+    field: u64 = 0
+    busy: bool = false
+    entries: Vec<radio.model.Station> = []
+    checked: Vec<bool> = []
+    import_cursor: u64 = 0
+    message: str = ""
+    current: Option<radio.model.Station> = .None
+    station_name: str = ""
+    playback: str = "IDLE"
+    meter: str = ""
+    metadata: str = ""
+    dirty: bool = false
+}
+
+pub fn App.make(move config: radio.config.Config, move keys: radio.input.Keymap, move library: radio.model.Library) -> App {
+    App { config, keys, library }
+}
+
+priv fn lower(text: str) -> str needs { radio.platform.Native } {
+    let result = ""
+    for c in text.chars() {
+        if c == 0x130 { result.push("i\u{307}") }
+        else { result.push(std.text.from_scalar(radio.platform.terminal_lower(c))) }
+    }
+    result
+}
+
+priv fn matches_filter(s: radio.model.Station, filter: str) -> bool needs { radio.platform.Native } {
+    filter.is_empty() || lower("${s.name} ${s.country_label()} ${s.tags}").contains(filter)
+}
+
+priv fn App.visible(a: App) -> Vec<radio.model.Station> needs { radio.platform.Native } {
+    let stations: Vec<radio.model.Station> = []
+    if a.section == 2 {
+        return a.results.clone()
+    }
+    let filter = lower(a.filters[a.section])
+    if a.section == 0 {
+        for station in a.library.favorites {
+            if matches_filter(station, filter) { stations.push(station.clone()) }
+        }
+    } else {
+        for entry in a.library.history {
+            if matches_filter(entry.station, filter) { stations.push(entry.station.clone()) }
+        }
+    }
+    stations
+}
+
+priv fn App.selected(a: App) -> Option<radio.model.Station> needs { radio.platform.Native } {
+    a.visible().get_cloned(a.rows[a.section])
+}
+
+priv fn App.move_row(mut a: App, delta: i64) needs { radio.platform.Native } {
+    let index = a.section
+    let current = a.rows[index]
+    let count = a.visible().len()
+    let maximum = if count > 0 { count - 1 } else { 0 }
+    let changed = if delta < 0 { current - std.num.min(current, (-delta).to_u64()) } else { current + delta.to_u64() }
+    a.rows[index] = std.num.min(maximum, changed)
+}
+
+pub fn App.record(mut a: App, move station: radio.model.Station) needs { radio.platform.Native } {
+    // Keep the History cursor on the same station, not the same index, when it moves to the top.
+    let selected: Option<radio.model.Station> = if a.section == 1 { a.selected() } else { .None }
+    a.library.record(move station, a.config.history_limit)
+    a.dirty = true
+    if selected is .Some(previous) {
+        let visible = a.visible()
+        for i in 0..visible.len() {
+            if visible[i].id == previous.id { a.rows[1] = i; return }
+        }
+        a.move_row(0)
+    }
+}
+
+priv fn App.schedule_search(mut a: App, immediate: bool, now: u64) -> Effect {
+    a.searching = true
+    if immediate { a.search_due = 0; return .Search }
+    a.search_due = now + a.config.debounce_ms
+    .None
+}
+
+priv fn App.set_section(mut a: App, section: u64, now: u64) -> Effect {
+    a.section = section
+    a.last_g = .None
+    if section == 2 && !a.loaded && !a.searching { a.schedule_search(true, now) } else { .None }
+}
+
+pub fn App.search_success(mut a: App, move stations: Vec<radio.model.Station>) {
+    // Ignore replies to a previous query during the debounce window.
+    if a.search_due != 0 { return }
+    a.searching = false
+    a.loaded = true
+    let active = std.mem.take(mut a.current)
+    if active is .Some(station) {
+        for candidate in stations { let _ = station.update_metadata_from(candidate) }
+        a.current = .Some(station)
+    }
+    for candidate in stations {
+        for saved in mut a.library.favorites {
+            if saved.update_metadata_from(candidate) { a.dirty = true }
+        }
+        for entry in mut a.library.history {
+            if entry.station.update_metadata_from(candidate) { a.dirty = true }
+        }
+    }
+    a.results = stations
+    a.rows[2] = 0
+    a.offsets[2] = 0
+    a.message = ""
+}
+
+pub fn App.search_error(mut a: App, message: str) {
+    if a.search_due != 0 { return }
+    a.searching = false
+    a.loaded = true
+    a.message = radio.model.clean(message)
+}
+
+pub fn App.import_success(mut a: App, move entries: Vec<radio.model.Station>) {
+    if a.mode != "add" || !a.busy { return }
+    a.busy = false
+    a.message = ""
+    let checked: Vec<bool> = []
+    for i in 0..entries.len() { checked.push(entries.len() == 1) }
+    a.entries = entries
+    a.checked = checked
+    a.import_cursor = 0
+    a.mode = "import"
+}
+
+pub fn App.import_error(mut a: App, message: str) {
+    if a.mode != "add" || !a.busy { return }
+    a.busy = false
+    a.message = radio.model.clean(message)
+}
+
+priv fn App.close_dialog(mut a: App) {
+    a.mode = "normal"
+    a.modal_station = .None
+}
+
+priv fn App.toggle_favorite(mut a: App) needs { radio.platform.Native } {
+    let .Some(station) = a.selected() else { return }
+    let name = station.name.clone()
+    if a.library.is_saved(station) {
+        a.library.remove(station.id)
+        a.message = "Removed $name from favorites"
+    } else {
+        let _ = a.library.add(move station)
+        a.message = "Saved $name"
+    }
+    a.dirty = true
+    a.move_row(0)
+}
+
+priv fn App.handle_preview(mut a: App, key: str) -> Effect needs { radio.platform.Native } {
+    let cursor = a.import_cursor
+    match key {
+        "esc" => { a.close_dialog(); a.message = "" },
+        "up" | "k" => { if cursor > 0 { a.import_cursor -= 1 } },
+        "down" | "j" => { if cursor + 1 < a.entries.len() { a.import_cursor += 1 } },
+        "space" => { if cursor < a.checked.len() { a.checked[cursor] = !a.checked[cursor] } },
+        "a" => {
+            let all = for yes in a.checked { if !yes { break false } } else { true }
+            for yes in mut a.checked { yes = !all }
+        },
+        "enter" | "p" => {
+            let selected: Vec<radio.model.Station> = []
+            for i in 0..a.entries.len() {
+                if a.checked[i] { selected.push(a.entries[i].clone()) }
+            }
+            if selected.is_empty() || (key == "p" && selected.len() != 1) {
+                a.message = "Select streams with Space; save-and-play requires exactly one"
+                return .None
+            }
+            let added: u64 = 0
+            for station in selected {
+                if a.library.add(move station.clone()) { added += 1 }
+            }
+            if added > 0 { a.dirty = true }
+            a.message = "Added $added favorite(s); ${selected.len() - added} already saved"
+            a.section = 0
+            a.entries.clear()
+            a.checked.clear()
+            a.close_dialog()
+            if key == "p" {
+                let chosen = selected[0]
+                for station in a.library.favorites {
+                    if radio.model.same_url(station.url, chosen.url) { return .Play(station.clone()) }
+                }
+                return .Play(chosen.clone())
+            }
+        },
+        _ => (),
+    }
+    .None
+}
+
+priv fn App.handle_modal(mut a: App, key: str, now: u64) -> Effect needs { radio.platform.Native } {
+    let section = a.section
+    match a.mode {
+        "editing" => {
+            match key {
+                "esc" => a.close_dialog(),
+                "tab" => { a.tabs_focus = false; a.close_dialog() },
+                "enter" => {
+                    a.close_dialog()
+                    if section == 2 { return a.schedule_search(true, now) }
+                },
+                _ => {
+                    let changed = if section == 2 { radio.input.edit(mut a.query, key) }
+                                  else { radio.input.edit(mut a.filters[section], key) }
+                    if changed {
+                        a.rows[section] = 0
+                        a.offsets[section] = 0
+                        if section == 2 { return a.schedule_search(false, now) }
+                    }
+                },
+            }
+        },
+        "add" => {
+            if key == "esc" {
+                a.close_dialog()
+                a.busy = false
+                a.message = ""
+                return .CancelImport
+            }
+            if !a.busy {
+                match key {
+                    "tab" | "shift+tab" => a.field = 1 - a.field,
+                    "enter" => {
+                        if a.source.trim().is_empty() { a.message = "Enter a stream URL or .pls path" }
+                        else {
+                            a.busy = true
+                            a.message = "Reading source…"
+                            return .Import
+                        }
+                    },
+                    _ => {
+                        if a.field == 0 { let _ = radio.input.edit(mut a.source, key) }
+                        else { let _ = radio.input.edit(mut a.name, key) }
+                    },
+                }
+            }
+        },
+        "import" => return a.handle_preview(key),
+        "confirm" => {
+            if key == "esc" || key == "n" { a.close_dialog() }
+            else if key == "y" || key == "enter" {
+                let selection = std.mem.take(mut a.modal_station)
+                if selection is .Some(station) {
+                    a.library.remove(station.id)
+                    a.dirty = true
+                    a.move_row(0)
+                    a.message = "Removed ${station.name} from favorites"
+                }
+                a.close_dialog()
+            }
+        },
+        "help" => {
+            match key {
+                "esc" | "?" | "q" => a.close_dialog(),
+                "down" | "j" => a.help_scroll = std.num.min(a.help_scroll + 1, 27),
+                "up" | "k" => { if a.help_scroll > 0 { a.help_scroll -= 1 } },
+                _ => (),
+            }
+        },
+        "details" => { if key == "esc" || key == "enter" || key == "i" { a.close_dialog() } },
+        _ => (),
+    }
+    .None
+}
+
+pub fn App.key(mut a: App, key: str, now: u64) -> Effect needs { radio.platform.Native } {
+    if key == "ctrl+c" { return .Quit }
+    if a.mode != "normal" { return a.handle_modal(key, now) }
+    let section = a.section
+    if key == "g" {
+        if a.last_g is .Some(previous) && now - previous < 700 {
+            a.rows[section] = 0
+            a.last_g = .None
+        } else { a.last_g = .Some(now) }
+        return .None
+    }
+    a.last_g = .None
+    match a.keys.action(key) {
+        "quit" => return .Quit,
+        "saved" => return a.set_section(0, now),
+        "history" => return a.set_section(1, now),
+        "search" => return a.set_section(2, now),
+        "focus" => a.tabs_focus = !a.tabs_focus,
+        "previous_tab" => return a.set_section((section + 2) % 3, now),
+        "next_tab" => return a.set_section((section + 1) % 3, now),
+        "up" => { if !a.tabs_focus { a.move_row(-1) } },
+        "down" => { if a.tabs_focus { a.tabs_focus = false } else { a.move_row(1) } },
+        "top" => a.rows[section] = 0,
+        "bottom" => {
+            let len = a.visible().len()
+            a.rows[section] = if len > 0 { len - 1 } else { 0 }
+        },
+        "page_up" => a.move_row(-20),
+        "page_down" => a.move_row(20),
+        "half_page_up" => a.move_row(-10),
+        "half_page_down" => a.move_row(10),
+        "play" => {
+            if a.tabs_focus { a.tabs_focus = false }
+            else if a.selected() is .Some(station) { return .Play(station) }
+        },
+        "favorite" => a.toggle_favorite(),
+        "remove" => {
+            if section == 0 && a.selected() is .Some(station) {
+                a.modal_station = .Some(station)
+                a.mode = "confirm"
+            }
+        },
+        "add" => {
+            a.mode = "add"
+            a.source = ""
+            a.name = ""
+            a.field = 0
+            a.busy = false
+            a.message = ""
+        },
+        "pause" => return .Pause,
+        "stop" => return .Stop,
+        "volume_up" => {
+            a.library.volume = std.num.min(a.library.volume + 5, 100)
+            a.dirty = true
+            return .Volume
+        },
+        "volume_down" => {
+            a.library.volume -= std.num.min(a.library.volume, 5)
+            a.dirty = true
+            return .Volume
+        },
+        "mute" => {
+            a.library.muted = !a.library.muted
+            a.dirty = true
+            return .Mute
+        },
+        "filter" => { a.tabs_focus = false; a.mode = "editing" },
+        "sort" => {
+            if section == 2 {
+                a.sort = a.sort.next()
+                a.reversed = false
+                return a.schedule_search(true, now)
+            }
+        },
+        "reverse" => {
+            if section == 2 {
+                a.reversed = !a.reversed
+                return a.schedule_search(true, now)
+            }
+        },
+        "refresh" => { if section == 2 { return a.schedule_search(true, now) } },
+        "details" => {
+            if a.selected() is .Some(station) {
+                a.modal_station = .Some(station)
+                a.mode = "details"
+            }
+        },
+        "help" => { a.help_scroll = 0; a.mode = "help" },
+        _ => (),
+    }
+    .None
+}
+
+pub fn App.paste(mut a: App, text: str, now: u64) {
+    let clean = radio.model.clean(text)
+    let cut: u64 = 0
+    let count: u64 = 0
+    while cut < clean.len() && count < 8192 {
+        cut += std.text.decode_char(clean, cut).len
+        count += 1
+    }
+    let safe = clean[0..cut]
+    if a.mode == "editing" {
+        if a.section == 2 {
+            a.query.push(safe)
+            let _ = a.schedule_search(false, now)
+        } else { a.filters[a.section].push(safe) }
+    } else if a.mode == "add" && !a.busy {
+        if a.field == 0 { a.source.push(safe) } else { a.name.push(safe) }
+    }
+}
+
+pub fn App.frame(mut a: App, width: u64, height: u64) -> str needs { radio.platform.Native } {
+    let stations = a.visible()
+    let saved_ids: Vec<radio.model.StationId> = []
+    for station in a.library.favorites { saved_ids.push(station.id.clone()) }
+    let section = a.section
+    let selected = a.rows[section]
+    let capacity = if height > 15 { height - 14 - (if a.message.is_empty() { 0 } else { 1 }) } else { 1 }
+    let offset = std.num.min(a.offsets[section], if stations.len() > capacity { stations.len() - capacity } else { 0 })
+    if selected < offset { offset = selected }
+    else if selected >= offset + capacity { offset = selected - capacity + 1 }
+    a.offsets[section] = offset
+    let help = if a.mode == "help" { a.keys.help() } else { [] }
+    let state = radio.view.View {
+        section,
+        tabs_focus: a.tabs_focus,
+        sort: a.sort.label(),
+        reversed: a.reversed,
+        searching: a.searching,
+        filter: if section == 2 { a.query.clone() } else { a.filters[section].clone() },
+        mode: a.mode.clone(),
+        accent: a.config.accent.clone(),
+        stations,
+        selected,
+        offset,
+        current: a.current.clone(),
+        station_name: a.station_name.clone(),
+        saved_ids,
+        playback: a.playback.clone(),
+        meter: a.meter.clone(),
+        metadata: a.metadata.clone(),
+        volume: a.library.volume,
+        muted: a.library.muted,
+        message: a.message.clone(),
+        help_hint: a.keys.hint("help"),
+        help,
+        help_scroll: a.help_scroll,
+        modal_station: a.modal_station.clone(),
+        source: a.source.clone(),
+        name: a.name.clone(),
+        field: a.field,
+        busy: a.busy,
+        entries: a.entries.clone(),
+        checked: a.checked.clone(),
+        import_cursor: a.import_cursor,
+    }
+    radio.view.draw(state, width, height)
+}
+
+priv fn test_app() -> App fails { radio.input.KeyError } {
+    let config = radio.config.defaults()
+    let keys = radio.input.keymap(config.keybindings)?
+    App.make(move config, move keys, radio.model.empty_library())
+}
+
+test "tab focus navigation does not play a station" {
+    provide { radio.platform.Native } {
+        let a = test_app()?
+        let station = radio.model.custom("https://example.org/live", "Station", .None)
+        let _ = a.library.add(move station)
+        let _ = a.key("tab", 1)
+        assert a.tabs_focus
+        let _ = a.key("right", 2)
+        assert a.section == 1 && a.tabs_focus
+        let _ = a.key("left", 3)
+        assert a.section == 0 && a.tabs_focus
+        assert a.key("enter", 4) is .None
+        assert !a.tabs_focus
+        assert a.key("enter", 5) is .Play(_)
+    }
+}
+
+test "filters keep History selection on the same station after replay" {
+    provide { radio.platform.Native } {
+        let a = test_app()?
+        let old = radio.model.custom("https://example.org/one", "Old radio", .None)
+        let other = radio.model.custom("https://example.org/two", "New radio", .None)
+        let hidden = radio.model.custom("https://example.org/three", "Other", .None)
+        a.record(move old.clone())
+        a.record(move other)
+        a.record(move hidden)
+        let _ = a.key("2", 1)
+        let _ = a.key("/", 2)
+        a.paste("radio", 3)
+        let _ = a.key("tab", 4)
+        let _ = a.key("down", 5)
+        let .Some(selected) = a.selected() else { assert false; return }
+        assert selected.id == old.id
+        a.record(move old.clone())
+        assert a.rows[1] == 0
+        assert a.selected() is .Some(current) && current.id == old.id
+    }
+}
+
+test "typing in Search debounces results but Tab keeps the query" {
+    provide { radio.platform.Native } {
+        let a = test_app()?
+        assert a.key("3", 100) is .Search
+        let _ = a.key("/", 110)
+        let _ = a.key("j", 120)
+        let _ = a.key("a", 130)
+        assert a.search_due == 480
+        a.search_success([])
+        assert a.searching && !a.loaded
+        let _ = a.key("tab", 140)
+        assert a.query == "ja" && a.mode == "normal"
+        assert a.search_due == 480
+        assert a.key("o", 150) is .Search
+        assert a.sort is .Clicks
+        assert a.search_due == 0
+    }
+}

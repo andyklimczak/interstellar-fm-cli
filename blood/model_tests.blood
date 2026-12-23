@@ -1,0 +1,48 @@
+namespace radio.model;
+
+test "favorites and history stay independent and reuse custom IDs by URL" {
+    provide { radio.platform.Native } {
+        let original = custom("https://example.com/live", "", .None)
+        let library = empty_library()
+        assert original.uses_default_custom_name()
+        assert library.add(original.clone())
+        assert !library.add(custom("https://EXAMPLE.com:443/live#radio", "New", .None))
+        library.record(original.clone(), 2)
+        library.record(custom("https://example.com/other", "Other", .None), 2)
+        library.record(original.clone(), 2)
+        assert library.history.len() == 2
+        assert library.history[0].station.id == original.id
+        assert library.history[0].last_played_at > 0
+        library.remove(original.id)
+        assert !library.is_saved(original)
+        assert library.history.len() == 2
+        assert library.add(custom("https://example.com/live#again", "Renamed", .None))
+        assert library.is_saved(original)
+        assert library.favorites[0].name == "Renamed"
+        assert !same_url("https://example.com/live?key=1", "https://example.com/live?key=2")
+        library.record(original.clone(), 0)
+        assert library.history.is_empty()
+    }
+}
+
+test "directory metadata refresh preserves identity name and known values" {
+    let id = StationId { source: "radio_browser", id: "rb-id" }
+    let saved = Station { id: id.clone(), name: "Saved", url: "https://example.com/", country: "Germany", clicks: .Some(123) }
+    let fresh = Station { id: id.clone(), name: "Updated", url: "https://example.net/", countrycode: "DE", votes: .Some(0) }
+    assert saved.country_label() == "Germany"
+    assert saved.update_metadata_from(fresh)
+    assert saved.id == id
+    assert saved.name == "Saved"
+    assert saved.url == "https://example.com/"
+    assert saved.country_label() == "DE"
+    assert saved.country == ""
+    assert saved.votes == Option<u64>.Some(0)
+    assert saved.clicks == Option<u64>.Some(123)
+    assert !saved.update_metadata_from(fresh)
+}
+
+test "clean removes ANSI colors hyperlinks and control characters" {
+    assert clean("\x1b[31mRádio\x1b[0m\n\x07\u{0085}") == "Rádio"
+    assert clean("\x1b]8;;https://example.com\x1b\\FM\x1b]8;;\x07") == "FM"
+    assert clean("\x1b(0Jazz") == "Jazz"
+}

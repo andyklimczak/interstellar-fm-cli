@@ -1,0 +1,210 @@
+namespace radio.model;
+
+@derive(Eq, std.Json)
+pub struct StationId {
+    pub source: str,
+    pub id: str,
+}
+
+@derive(std.Json)
+pub struct Station {
+    pub id: StationId,
+    pub name: str,
+    pub url: str,
+    @std.Json(omit_empty)
+    pub countrycode: str = "",
+    @std.Json(omit_empty)
+    pub country: str = "",
+    pub codec: str = "",
+    pub bitrate: u64 = 0,
+    pub votes: Option<u64> = .None,
+    pub clicks: Option<u64> = .None,
+    pub tags: str = "",
+    pub language: str = "",
+    pub homepage: str = "",
+    pub playlist_source: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct HistoryEntry {
+    pub station: Station,
+    pub last_played_at: u64,
+}
+
+@derive(std.Json)
+pub struct Library {
+    pub version: u64 = 1,
+    pub favorites: Vec<Station> = [],
+    pub history: Vec<HistoryEntry> = [],
+    pub volume: u8 = 70,
+    pub muted: bool = false,
+}
+
+pub struct Error {
+    pub text: str,
+}
+
+pub fn empty_library() -> Library {
+    Library {}
+}
+
+pub fn custom(url: str, name: str, source: Option<str>) -> Station needs { radio.platform.Native } {
+    let trimmed = name.trim()
+    let host = radio.platform.url_host(url)
+    let label = if !trimmed.is_empty() { clean(trimmed) }
+        else if !host.is_empty() { host }
+        else { "Custom station" }
+    Station {
+        id: StationId { source: "custom", id: radio.platform.uuid() },
+        name: label,
+        url: url.clone(),
+        playlist_source: source.clone(),
+    }
+}
+
+pub fn Station.uses_default_custom_name(s: Station) -> bool needs { radio.platform.Native } {
+    if s.id.source != "custom" { return false }
+    let host = radio.platform.url_host(s.url)
+    !host.is_empty() && host == s.name
+}
+
+pub fn Station.country_label(s: Station) -> str {
+    if !s.countrycode.is_empty() { return s.countrycode.clone() }
+    if !s.country.is_empty() { return s.country.clone() }
+    "—"
+}
+
+/// Refresh directory counts and country code without changing saved names or identity.
+pub fn Station.update_metadata_from(mut s: Station, other: Station) -> bool {
+    if s.id != other.id { return false }
+    let changed = false
+    if other.votes.is_some() && s.votes != other.votes {
+        s.votes = other.votes
+        changed = true
+    }
+    if other.clicks.is_some() && s.clicks != other.clicks {
+        s.clicks = other.clicks
+        changed = true
+    }
+    if !other.countrycode.is_empty() && (s.countrycode != other.countrycode || !s.country.is_empty()) {
+        s.countrycode = other.countrycode.clone()
+        s.country = ""
+        changed = true
+    }
+    changed
+}
+
+pub fn Library.is_saved(library: Library, s: Station) -> bool {
+    for saved in library.favorites {
+        if saved.id == s.id { return true }
+    }
+    false
+}
+
+pub fn Library.remove(mut library: Library, id: StationId) {
+    library.favorites.retain() { s => s.id != id }
+}
+
+/// Reuse the custom identity from history when the same URL is imported again.
+pub fn Library.add(mut library: Library, move s: Station) -> bool needs { radio.platform.Native } {
+    if s.id.source == "custom" {
+        for saved in library.favorites {
+            if saved.id.source == "custom" && same_url(saved.url, s.url) { return false }
+        }
+        for entry in library.history {
+            if entry.station.id.source == "custom" && same_url(entry.station.url, s.url) {
+                s.id = entry.station.id.clone()
+                break
+            }
+        }
+    }
+    if library.is_saved(s) { return false }
+    library.favorites.push(move s)
+    true
+}
+
+pub fn Library.record(mut library: Library, move s: Station, limit: u64) needs { radio.platform.Native } {
+    if limit == 0 {
+        library.history.clear()
+        return
+    }
+    library.history.retain() { entry => entry.station.id != s.id }
+    library.history.insert(0, HistoryEntry {
+        station: move s,
+        last_played_at: radio.platform.epoch_secs(),
+    }) catch { std.NotFound { .. } => { assert false } }
+    library.history.truncate(limit)
+}
+
+pub fn same_url(a: str, b: str) -> bool needs { radio.platform.Native } {
+    if a == b { return true }
+    let a_url = radio.platform.url_join("", a)
+    let b_url = radio.platform.url_join("", b)
+    if a_url.is_empty() || b_url.is_empty() { return false }
+    let a_end = a_url.find("#") ?? a_url.len()
+    let b_end = b_url.find("#") ?? b_url.len()
+    a_url[0..a_end] == b_url[0..b_end]
+}
+
+@derive(Copy)
+priv enum Escape {
+    Ground,
+    Start,
+    Intermediate,
+    Csi,
+    Osc,
+    String,
+    StringEnd,
+}
+
+/// Strip escape sequences and standalone C0/C1 controls from display text.
+pub fn clean(text: str) -> str {
+    let state = Escape.Ground
+    let out = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let decoded = std.text.decode_char(text, at)
+        let c = decoded.c
+        at += decoded.len
+        if c == 24 || c == 26 {
+            state = .Ground
+            continue
+        }
+        state = match state {
+            .Ground => {
+                if c == 27 { .Start }
+                else {
+                    if c >= 32 && (c < 127 || c > 159) { std.text.push_char(mut out, c) }
+                    .Ground
+                }
+            },
+            .Start => match c {
+                27 => .Start,
+                91 => .Csi,
+                93 => .Osc,
+                80 | 88 | 94 | 95 => .String,
+                b if b < 32 => .Start,
+                b if b <= 47 => .Intermediate,
+                _ => .Ground,
+            },
+            .Intermediate => {
+                if c == 27 { .Start }
+                else if c < 48 || c == 127 { .Intermediate }
+                else { .Ground }
+            },
+            .Csi => {
+                if c == 27 { .Start }
+                else if c >= 64 && c <= 126 { .Ground }
+                else { .Csi }
+            },
+            .Osc => {
+                if c == 7 { .Ground }
+                else if c == 27 { .StringEnd }
+                else { .Osc }
+            },
+            .String => if c == 27 { .StringEnd } else { .String },
+            .StringEnd => if c == 92 { .Ground } else if c == 27 { .Start } else { .Ground },
+        }
+    }
+    out
+}

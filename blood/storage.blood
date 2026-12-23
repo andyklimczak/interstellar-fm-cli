@@ -1,0 +1,78 @@
+namespace radio.model;
+
+pub fn load_library(dir: str, limit: u64) -> Library needs { radio.platform.Native } fails { Error } {
+    let path = std.path.join(dir, "library.json")
+    if !radio.platform.path_exists(path) { return empty_library() }
+    let saved = radio.platform.read_file(path, std.u64.MAX)
+    if saved.closed { fail Error { text: "Cannot read $path" } }
+    let corrupt = "Corrupt $path — preserved; restore library.json.bak or move the corrupt file aside"
+    let library = std.json.decode<Library>(saved.data) catch {
+        std.json.Bad { .. } => { fail Error { text: corrupt.clone() } },
+    }
+    for s in mut library.favorites {
+        if !normalize_station(mut s) { fail Error { text: corrupt.clone() } }
+    }
+    for entry in mut library.history {
+        if !normalize_station(mut entry.station) { fail Error { text: corrupt.clone() } }
+    }
+    if library.version != 1 {
+        fail Error { text: "Unsupported library schema ${library.version} — file left untouched" }
+    }
+    library.volume = std.num.min(library.volume, 100u8)
+    let ids: Vec<StationId> = []
+    library.favorites.retain() { s => keep_id(mut ids, s.id) }
+    ids.clear()
+    library.history.retain() { entry => keep_id(mut ids, entry.station.id) }
+    library.history.truncate(limit)
+    library
+}
+
+pub fn save_library(dir: str, library: Library) needs { radio.platform.Native } fails { Error } {
+    let path = std.path.join(dir, "library.json")
+    let text = std.json.format_pretty(std.json.encode(library)) catch {
+        std.json.Bad { .. } => { fail Error { text: "Cannot encode $path" } },
+    }
+    if !radio.platform.save_atomic(path, text) { fail Error { text: "Unable to replace library.json" } }
+}
+
+priv fn keep_id(mut ids: Vec<StationId>, id: StationId) -> bool {
+    if ids.contains(id) { return false }
+    ids.push(id.clone())
+    true
+}
+
+priv fn normalize_station(mut s: Station) -> bool {
+    if s.bitrate > std.u32.MAX.to_u64() { return false }
+    if s.id.source == "radio_browser" { return true }
+    if s.id.source != "custom" { return false }
+    let uuid = canonical_uuid(s.id.id)
+    if uuid.is_empty() { return false }
+    s.id.id = uuid
+    true
+}
+
+// Rust's UUID serializer writes lower-case hyphenated IDs, including when it reads a compact ID.
+priv fn canonical_uuid(value: str) -> str {
+    let start: u64 = 0
+    let end = value.len()
+    let hyphenated = end != 32
+    if end == 38 && value.starts_with("{") && value.ends_with("}") {
+        start = 1
+        end -= 1
+    } else if end == 45 && value.starts_with("urn:uuid:") {
+        start = 9
+    }
+    if hyphenated && end - start != 36 { return "" }
+    let out = std.bytes.Bytes.with_capacity(36)
+    for i in 0..(end - start) {
+        let b = std.text.ascii_lower(value.byte(start + i))
+        if hyphenated && (i == 8 || i == 13 || i == 18 || i == 23) {
+            if b != '-' { return "" }
+        } else if !(b >= '0' && b <= '9') && !(b >= 'a' && b <= 'f') {
+            return ""
+        }
+        if !hyphenated && (i == 8 || i == 12 || i == 16 || i == 20) { out.push_byte('-') }
+        out.push_byte(b)
+    }
+    out.to_str() ?? ""
+}

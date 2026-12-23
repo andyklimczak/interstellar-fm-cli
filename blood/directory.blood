@@ -1,0 +1,409 @@
+namespace radio.directory
+
+@derive(Copy, Eq, Default)
+pub enum Sort {
+    Clicks,
+    Name,
+    ClickTrend,
+    @std.Default(default) Votes,
+}
+
+pub fn Sort.label(sort: Sort) -> str {
+    match sort {
+        .Clicks => "Clicks",
+        .Name => "Name",
+        .ClickTrend => "Click trend",
+        .Votes => "Votes",
+    }
+}
+
+pub fn Sort.field(sort: Sort) -> str {
+    match sort {
+        .Clicks => "clickcount",
+        .Name => "name",
+        .ClickTrend => "clicktrend",
+        .Votes => "votes",
+    }
+}
+
+pub fn Sort.descending(sort: Sort, reversed: bool) -> bool {
+    (sort != .Name) != reversed
+}
+
+pub fn Sort.next(sort: Sort) -> Sort {
+    match sort {
+        .Clicks => .Name,
+        .Name => .ClickTrend,
+        .ClickTrend => .Votes,
+        .Votes => .Clicks,
+    }
+}
+
+pub enum Event {
+    SearchResult(Vec<radio.model.Station>),
+    SearchError(str),
+    Refreshed(Option<radio.model.Station>),
+}
+
+/// Owns its pending HTTP handles; call `stop` before discarding it.
+pub struct Directory {
+    priv mirrors: Mirrors,
+    priv needs_discovery: bool,
+    priv discovery: Option<Request> = .None,
+    priv search_request: Option<Request> = .None,
+    priv refresh_request: Option<Refresh> = .None,
+    priv clicks: Vec<Request> = [],
+}
+
+priv struct Mirrors {
+    priv hosts: Vec<str>,
+    priv cooldown_until: u64 = 0,
+}
+
+pub fn new(api_base: Option<str>) -> Directory needs { radio.platform.Native } {
+    if api_base is .Some(base) {
+        return Directory { mirrors: Mirrors { hosts: [base.clone()] }, needs_discovery: false }
+    }
+    let first = "https://de1.api.radio-browser.info"
+    let second = "https://de2.api.radio-browser.info"
+    let hosts: Vec<str> = if radio.platform.epoch_secs() % 2 == 0 { [first, second] } else { [second, first] }
+    Directory { mirrors: Mirrors { hosts }, needs_discovery: true }
+}
+
+pub fn Directory.search(mut d: Directory, query: str, sort: Sort, reversed: bool) -> () needs { radio.platform.Native } {
+    d.cancel_search()
+    d.search_request = .Some(request(search_path(query, sort, reversed)))
+}
+
+pub fn Directory.refresh(mut d: Directory, id: str) -> () needs { radio.platform.Native } {
+    d.cancel_refresh()
+    let canonical = station_uuid(id)
+    d.refresh_request = if canonical.is_empty() {
+        .Some(.Invalid)
+    } else {
+        .Some(.Request(request("json/stations/byuuid/$canonical")))
+    }
+}
+
+pub fn Directory.click(mut d: Directory, id: str) {
+    let canonical = station_uuid(id)
+    if !canonical.is_empty() { d.clicks.push(request("json/url/$canonical")) }
+}
+
+pub fn Directory.cancel_search(mut d: Directory) -> () needs { radio.platform.Native } {
+    if std.mem.take(mut d.discovery) is .Some(active) { active.close() }
+    if std.mem.take(mut d.search_request) is .Some(active) { active.close() }
+}
+
+pub fn Directory.cancel_refresh(mut d: Directory) -> () needs { radio.platform.Native } {
+    if std.mem.take(mut d.refresh_request) is .Some(.Request(active)) { active.close() }
+}
+
+pub fn Directory.stop(mut d: Directory) -> () needs { radio.platform.Native } {
+    d.cancel_search()
+    d.cancel_refresh()
+    for active in mut d.clicks { active.close() }
+    d.clicks.clear()
+}
+
+pub fn Directory.poll(mut d: Directory) -> Vec<Event> needs { radio.platform.Native } {
+    let events: Vec<Event> = []
+    if d.search_request.is_some() && d.poll_discovery() {
+        if std.mem.take(mut d.search_request) is .Some(active) {
+            match active.tick<Vec<RadioStation>>(mut d.mirrors, REQUEST_BUDGET_MS) {
+                .Pending => d.search_request = .Some(active),
+                .Done(payload) => events.push(.SearchResult(search_stations(payload))),
+                .Error(message) => events.push(.SearchError(message)),
+            }
+        }
+    }
+    if std.mem.take(mut d.refresh_request) is .Some(refresh) {
+        match refresh {
+            .Invalid => events.push(.Refreshed(.None)),
+            .Request(active) => {
+                match active.tick<Vec<RadioStation>>(mut d.mirrors, REQUEST_BUDGET_MS) {
+                    .Pending => d.refresh_request = .Some(.Request(active)),
+                    .Done(payload) => events.push(.Refreshed(refreshed_station(payload))),
+                    .Error(_) => events.push(.Refreshed(.None)),
+                }
+            },
+        }
+    }
+    let i: u64 = 0
+    while i < d.clicks.len() {
+        if d.clicks[i].tick<std.json.Value>(mut d.mirrors, REQUEST_BUDGET_MS) is .Pending {
+            i += 1
+        } else {
+            let last = d.clicks.len() - 1
+            d.clicks.swap(i, last)
+            d.clicks.truncate(last)
+        }
+    }
+    events
+}
+
+priv fn Directory.poll_discovery(mut d: Directory) -> bool needs { radio.platform.Native } {
+    if !d.needs_discovery { return true }
+    let active = std.mem.take(mut d.discovery) ?? request("json/servers")
+    match active.tick<Vec<Server>>(mut d.mirrors, DISCOVERY_BUDGET_MS) {
+        .Pending => {
+            d.discovery = .Some(active)
+            return false
+        },
+        .Done(servers) => add_discovered_mirrors(mut d.mirrors, servers),
+        .Error(_) => (),
+    }
+    d.needs_discovery = false
+    true
+}
+
+priv enum Refresh { Invalid, Request(Request) }
+
+priv enum Step<T: Discard> { Pending, Done(T), Error(str) }
+
+priv struct Request {
+    priv path: str,
+    priv hosts: Vec<str> = [],
+    priv next_host: u64 = 0,
+    priv handle: u64 = 0,
+    priv deadline: u64 = 0,
+    priv last_error: str = "No API mirrors configured",
+}
+
+priv const MAX_BYTES: u64 = 8 * 1024 * 1024
+priv const ATTEMPT_TIMEOUT_MS: u64 = 8000
+priv const REQUEST_BUDGET_MS: u64 = 18000
+priv const DISCOVERY_BUDGET_MS: u64 = 4000
+
+priv fn request(move path: str) -> Request { Request { path } }
+
+priv fn Request.close(mut r: Request) -> () needs { radio.platform.Native } {
+    if r.handle != 0 {
+        radio.platform.http_close(r.handle)
+        r.handle = 0
+    }
+}
+
+priv fn Request.tick<T: std.Json>(mut r: Request, mut mirrors: Mirrors, budget_ms: u64) -> Step<T> needs { radio.platform.Native } {
+    let now = radio.platform.now_ms()
+    if r.deadline == 0 {
+        if now < mirrors.cooldown_until {
+            return .Error(rate_limit_message((mirrors.cooldown_until - now) / 1000 + 1))
+        }
+        // The current operation keeps its original failover order even if another succeeds.
+        r.hosts = mirrors.hosts.clone()
+        r.deadline = now + budget_ms
+    }
+    loop {
+        let now = radio.platform.now_ms()
+        if now >= r.deadline {
+            r.close()
+            return .Error("Radio Browser request timed out; press r to retry")
+        }
+        if r.handle == 0 {
+            if r.next_host >= r.hosts.len() { return .Error(unavailable(r.last_error)) }
+            let url = request_url(r.hosts[r.next_host], r.path)
+            r.next_host += 1
+            r.handle = radio.platform.http_start(url, MAX_BYTES, std.num.min(ATTEMPT_TIMEOUT_MS, r.deadline - now))
+            if r.handle == 0 {
+                r.last_error = "Could not start HTTP request"
+                continue
+            }
+        }
+        if !radio.platform.http_ready(r.handle) { return .Pending }
+        let response = radio.platform.http_result(r.handle)
+        r.close()
+        if response.status == 429 {
+            let seconds = std.num.clamp(response.retry_after, 1, 3600)
+            mirrors.cooldown_until = radio.platform.now_ms() + seconds * 1000
+            return .Error(unavailable(rate_limit_message(seconds)))
+        }
+        if response.status >= 400 && response.status < 600 {
+            r.last_error = "HTTP ${response.status} for ${response.url}"
+            if response.status < 500 { return .Error(unavailable(r.last_error)) }
+            continue
+        }
+        if response.status == 0 || !response.error.is_empty() {
+            r.last_error = if response.error.is_empty() { "HTTP request failed" } else { response.error.clone() }
+            continue
+        }
+        let decoded = try std.json.decode<T>(response.body)
+        match decoded {
+            .Ok(value) => {
+                prefer_mirror(mut mirrors, r.hosts[r.next_host - 1])
+                return .Done(value)
+            },
+            .Err(error) => r.last_error = "Invalid API response: ${error.format()}",
+        }
+    }
+}
+
+priv fn unavailable(message: str) -> str { "Radio Browser unavailable: $message" }
+
+priv fn rate_limit_message(seconds: u64) -> str {
+    "Radio Browser is rate-limiting requests; retry in $seconds seconds"
+}
+
+priv fn prefer_mirror(mut mirrors: Mirrors, host: str) {
+    for i in 0..mirrors.hosts.len() {
+        if mirrors.hosts[i] == host {
+            if i != 0 {
+                let hosts = mirrors.hosts.slice(i, mirrors.hosts.len())
+                for j in 0..i { hosts.push(mirrors.hosts[j].clone()) }
+                mirrors.hosts = hosts
+            }
+            return
+        }
+    }
+}
+
+@derive(std.Json)
+priv struct Server { priv name: str }
+
+priv fn add_discovered_mirrors(mut mirrors: Mirrors, servers: Vec<Server>) {
+    for i in 0..std.num.min(servers.len(), 30) {
+        let host = discovered_host(servers[i].name)
+        if !host.is_empty() && !mirrors.hosts.contains(host) { mirrors.hosts.push(host) }
+    }
+}
+
+priv fn discovered_host(name: str) -> str {
+    let suffix = ".api.radio-browser.info"
+    if name.len() <= suffix.len() || !name.ends_with(suffix) { return "" }
+    for i in 0..(name.len() - suffix.len()) {
+        let b = name.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '-' { return "" }
+    }
+    "https://$name"
+}
+
+priv fn request_url(base: str, path: str) -> str {
+    let end = base.len()
+    while end > 0 && base.byte(end - 1) == '/' { end -= 1 }
+    "${base[0..end]}/$path"
+}
+
+priv fn trim_unicode(s: str) -> str {
+    let first = s.len()
+    let last: u64 = 0
+    let at: u64 = 0
+    while at < s.len() {
+        let decoded = std.text.decode_char(s, at)
+        if !std.text.is_whitespace(decoded.c) {
+            if first == s.len() { first = at }
+            last = at + decoded.len
+        }
+        at += decoded.len
+    }
+    if first < last { s[first..last].clone() } else { "" }
+}
+
+priv fn search_path(query: str, sort: Sort, reversed: bool) -> str {
+    let name = trim_unicode(query)
+    let searching = std.text.char_count(name) >= 2
+    let limit = if searching { "50" } else { "30" }
+    let reverse = if sort.descending(reversed) { "true" } else { "false" }
+    let path = "json/stations/search?limit=$limit&hidebroken=true&order=${sort.field()}&reverse=$reverse"
+    if searching {
+        path.push("&")
+        std.url.push_query(mut path, "name", name)
+    }
+    path
+}
+
+priv fn station_uuid(id: str) -> str {
+    let text = if id.len() == 32 {
+        for i in 0..id.len() {
+            if !std.text.is_ascii_hexdigit(id.byte(i)) { return "" }
+        }
+        "${id[0..8]}-${id[8..12]}-${id[12..16]}-${id[16..20]}-${id[20..32]}"
+    } else if id.len() == 38 && id.starts_with("{") && id.ends_with("}") {
+        id[1..37].clone()
+    } else if id.len() == 45 && id.is_char_boundary(9) && std.text.eq_ignore_ascii_case(id[0..9], "urn:uuid:") {
+        id[9..45].clone()
+    } else {
+        id.clone()
+    }
+    let parsed = std.Uuid.parse(text) catch { std.Malformed { .. } => return "" }
+    parsed.text()
+}
+
+@derive(std.Json)
+priv struct RadioStation {
+    priv stationuuid: Option<str> = .None,
+    priv name: Option<str> = .None,
+    priv url: Option<str> = .None,
+    priv url_resolved: Option<str> = .None,
+    priv countrycode: Option<str> = .None,
+    priv codec: Option<str> = .None,
+    priv bitrate: Option<u32> = .None,
+    priv votes: Option<u64> = .None,
+    priv clickcount: Option<u64> = .None,
+    priv tags: Option<str> = .None,
+    priv language: Option<str> = .None,
+    priv homepage: Option<str> = .None,
+    priv lastcheckok: Option<i32> = .None,
+}
+
+priv fn RadioStation.normalize(move s: RadioStation) -> Option<radio.model.Station> needs { radio.platform.Native } {
+    let id = s.stationuuid ?? ""
+    if id.is_empty() { return .None }
+    let url = radio.playlist.stream_url(s.url_resolved ?? "")
+    if url.is_empty() { url = radio.playlist.stream_url(s.url ?? "") }
+    if url.is_empty() { return .None }
+    let countrycode = std.text.ascii_upper_str(trim_unicode(s.countrycode ?? ""))
+    if countrycode.len() != 2 || !std.text.is_ascii_alpha(countrycode.byte(0)) || !std.text.is_ascii_alpha(countrycode.byte(1)) {
+        countrycode = ""
+    }
+    .Some(radio.model.Station {
+        id: radio.model.StationId { source: "radio_browser", id },
+        name: radio.model.clean(s.name ?? "Unnamed station"),
+        url,
+        countrycode,
+        country: "",
+        codec: s.codec ?? "",
+        bitrate: (s.bitrate ?? 0).to_u64(),
+        votes: s.votes,
+        clicks: s.clickcount,
+        tags: s.tags ?? "",
+        language: s.language ?? "",
+        homepage: s.homepage ?? "",
+        playlist_source: .None,
+    })
+}
+
+priv fn search_stations(move payload: Vec<RadioStation>) -> Vec<radio.model.Station> needs { radio.platform.Native } {
+    let stations: Vec<radio.model.Station> = []
+    for s in move payload {
+        if (s.lastcheckok ?? 1) == 1 {
+            if s.normalize() is .Some(station) { stations.push(station) }
+        }
+    }
+    // Sort indices stably to deduplicate untrusted IDs without changing the API's order.
+    let indices: Vec<u64> = []
+    let duplicate: Vec<bool> = []
+    for i in 0..stations.len() {
+        indices.push(i)
+        duplicate.push(false)
+    }
+    indices.sort_by { a, b => std.text.cmp(stations[a].id.id, stations[b].id.id) }
+    for i in 1..indices.len() {
+        if stations[indices[i - 1]].id.id == stations[indices[i]].id.id {
+            duplicate[indices[i]] = true
+        }
+    }
+    let result: Vec<radio.model.Station> = []
+    let i: u64 = 0
+    for station in move stations {
+        if !duplicate[i] { result.push(move station) }
+        i += 1
+    }
+    result
+}
+
+priv fn refreshed_station(move payload: Vec<RadioStation>) -> Option<radio.model.Station> needs { radio.platform.Native } {
+    for s in move payload {
+        if s.normalize() is .Some(station) { return .Some(station) }
+    }
+    .None
+}

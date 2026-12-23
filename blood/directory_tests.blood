@@ -1,0 +1,307 @@
+namespace radio.directory
+
+test "Sort cycles all labels and API fields with the original default and directions" {
+    let default_sort: Sort = std.Default.default()
+    assert default_sort == .Votes
+    let sorts: Vec<Sort> = [.Clicks, .Name, .ClickTrend, .Votes]
+    let labels: Vec<str> = ["Clicks", "Name", "Click trend", "Votes"]
+    let fields: Vec<str> = ["clickcount", "name", "clicktrend", "votes"]
+    for i in 0..sorts.len() {
+        let sort = sorts[i]
+        assert sort.label() == labels[i]
+        assert sort.field() == fields[i]
+        assert sort.next() == sorts[(i + 1) % sorts.len()]
+        assert sort.descending(false) == (sort != .Name)
+        assert sort.descending(true) == (sort == .Name)
+        let direction = if sort == .Name { "true" } else { "false" }
+        assert search_path("jazz", sort, true) == "json/stations/search?limit=50&hidebroken=true&order=${fields[i]}&reverse=$direction&name=jazz"
+    }
+}
+
+test "search_path trims Unicode, counts scalars, and form encodes typed queries" {
+    let browse = "json/stations/search?limit=30&hidebroken=true&order=votes&reverse=true"
+    assert search_path("", .Votes, false) == browse
+    assert search_path("　é　", .Votes, false) == browse
+    assert search_path(" jazz & soul+ ", .Name, false) == "json/stations/search?limit=50&hidebroken=true&order=name&reverse=false&name=jazz+%26+soul%2B"
+    assert search_path("　é好　", .Votes, false) == "json/stations/search?limit=50&hidebroken=true&order=votes&reverse=true&name=%C3%A9%E5%A5%BD"
+    assert request_url("http://127.0.0.1:8080/custom///", browse) == "http://127.0.0.1:8080/custom/$browse"
+}
+
+test "station_uuid accepts UUID forms and rejects arbitrary path components" {
+    let id = "01234567-89ab-cdef-0123-456789abcdef"
+    assert station_uuid(id) == id
+    assert station_uuid("0123456789ABCDEF0123456789ABCDEF") == id
+    assert station_uuid("URN:uuid:01234567-89AB-CDEF-0123-456789ABCDEF") == id
+    assert station_uuid("{01234567-89AB-CDEF-0123-456789ABCDEF}") == id
+    assert station_uuid("../01234567-89ab-cdef-0123-456789abcdef") == ""
+    assert station_uuid("01234567-89ab-cdef-0123-456789abcdé") == ""
+    assert station_uuid("　0123456789ABCDEF0123456789A") == ""
+}
+
+test "Mirrors validates discovery labels, bounds additions, deduplicates and rotates preference" {
+    let mirrors = Mirrors { hosts: ["https://de1.api.radio-browser.info", "https://de2.api.radio-browser.info"] }
+    let servers: Vec<Server> = [
+        Server { name: "de1.api.radio-browser.info" },
+        Server { name: "https://evil.api.radio-browser.info" },
+        Server { name: ".api.radio-browser.info" },
+        Server { name: "x.y.api.radio-browser.info" },
+        Server { name: "x.api.radio-browser.info.evil" },
+        Server { name: "good-1.api.radio-browser.info" },
+        Server { name: "good-1.api.radio-browser.info" },
+    ]
+    for i in 0..25 { servers.push(Server { name: "mirror$i.api.radio-browser.info" }) }
+    add_discovered_mirrors(mut mirrors, servers)
+    assert mirrors.hosts.len() == 26
+    assert !mirrors.hosts.contains("https://mirror23.api.radio-browser.info")
+    prefer_mirror(mut mirrors, "https://good-1.api.radio-browser.info")
+    assert mirrors.hosts[0] == "https://good-1.api.radio-browser.info"
+    assert mirrors.hosts[24] == "https://de1.api.radio-browser.info"
+    assert mirrors.hosts[25] == "https://de2.api.radio-browser.info"
+}
+
+test "search_stations preserves server order after filtering broken, invalid and duplicate stations" {
+    provide { radio.platform.Native } {
+        let body = r#"[
+            {"stationuuid":"wrong", "url":"https://example.com/broken", "lastcheckok":0},
+            {"stationuuid":"z", "url":"https://example.com/z", "name":"first"},
+            {"stationuuid":"a", "url":"https://example.com/a", "lastcheckok":null},
+            {"stationuuid":"z", "url":"https://example.com/duplicate", "name":"duplicate"},
+            {"stationuuid":"", "url":"https://example.com/no-id"},
+            {"stationuuid":"b", "url":"file:///tmp/bad"}
+        ]"#
+        let stations = search_stations(std.json.decode<Vec<RadioStation>>(body)?)
+        assert stations.len() == 2
+        assert stations[0].id.source == "radio_browser"
+        assert stations[0].id.id == "z"
+        assert stations[0].name == "first"
+        assert stations[1].id.id == "a"
+        assert search_stations([]).is_empty()
+    }
+}
+
+test "RadioStation.normalize handles null and unknown fields, URL fallback, locale and counts" {
+    provide { radio.platform.Native } {
+        let body = r#"[
+            {"stationuuid":"a", "url":"https://example.com/live", "url_resolved":"file:///tmp/bad", "countrycode":" de ", "country":"ignore", "bitrate":null, "votes":0, "clickcount":123, "extra":42},
+            {"stationuuid":"b", "url":"https://example.com/original", "url_resolved":"https://example.com/resolved#fragment", "name":"\u001b[31mRadio\u001b[0m", "countrycode":"é", "votes":null},
+            {"stationuuid":"c", "url":"https://example.com/live", "country":"ignored", "countrycode":null}
+        ]"#
+        let stations = search_stations(std.json.decode<Vec<RadioStation>>(body)?)
+        assert stations.len() == 3
+        assert stations[0].url == "https://example.com/live"
+        assert stations[0].name == "Unnamed station"
+        assert stations[0].countrycode == "DE"
+        assert stations[0].country == ""
+        assert stations[0].bitrate == 0
+        assert stations[0].votes == .Some(0)
+        assert stations[0].clicks == .Some(123)
+        assert stations[1].url == "https://example.com/resolved"
+        assert stations[1].name == "Radio"
+        assert stations[1].countrycode == ""
+        assert stations[1].votes == .None
+        assert stations[1].clicks == .None
+        assert stations[2].countrycode == ""
+        assert stations[2].country == ""
+    }
+}
+
+test "refreshed_station takes the first usable station without filtering by lastcheckok" {
+    provide { radio.platform.Native } {
+        let body = r#"[
+            {"stationuuid":"a", "url":"file:///tmp/bad"},
+            {"stationuuid":"b", "url":"https://example.com/live", "lastcheckok":0, "clickcount":0},
+            {"stationuuid":"c", "url":"https://example.com/other"}
+        ]"#
+        let station = refreshed_station(std.json.decode<Vec<RadioStation>>(body)?)
+        assert station.is_some()
+        if station is .Some(value) {
+            assert value.id.id == "b"
+            assert value.clicks == .Some(0)
+        }
+        assert refreshed_station([]).is_none()
+        assert (try std.json.decode<Vec<RadioStation>>(r#"[{"votes":false}]"#)).is_err()
+    }
+}
+
+priv fn mock_listener() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(.V4 { ip: std.sys.Ipv4Addr.from_bits(0x7f00_0001), port: 0 }, std.sys.ListenOptions {})?
+    errdefer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    move listener
+}
+
+priv fn accept_request(mut d: Directory, listener: std.os.Fd) -> std.os.Fd needs { radio.platform.Native, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let until = radio.platform.now_ms() + 3000
+    while radio.platform.now_ms() < until {
+        let _ = d.poll()
+        let accepted = try std.sys.Net.accept_nonblocking(listener)
+        if move accepted is .Ok(client) { return move client }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    fail std.sys.io(.TimedOut, "waiting for Radio Browser request")
+}
+
+priv fn request_headers(mut d: Directory, client: std.os.Fd) -> str needs { radio.platform.Native, std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let until = radio.platform.now_ms() + 3000
+    let bytes = std.bytes.Bytes.new()
+    while radio.platform.now_ms() < until {
+        let _ = d.poll()
+        if std.sys.Net.readable(client)? > 0 {
+            let _ = std.sys.Net.recv(client, mut bytes)?
+            let headers = bytes.to_str()?
+            if headers.contains("\r\n\r\n") { return headers }
+        }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    fail std.sys.io(.TimedOut, "waiting for Radio Browser request headers")
+}
+
+priv fn mock_reply(mut d: Directory, listener: std.os.Fd, response: str) -> str needs { radio.platform.Native, std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let client = accept_request(mut d, listener)?
+    defer std.sys.Net.close_quiet(move client)
+    let headers = request_headers(mut d, client)?
+    std.sys.Net.send(client, response)?
+    headers
+}
+
+priv fn await_events(mut d: Directory) -> Vec<Event> needs { radio.platform.Native, std.sys.Clock } fails { std.sys.IoError } {
+    let until = radio.platform.now_ms() + 3000
+    while radio.platform.now_ms() < until {
+        let events = d.poll()
+        if !events.is_empty() { return events }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    fail std.sys.io(.TimedOut, "waiting for Radio Browser result")
+}
+
+test "Directory.search fails over, remembers the working mirror, and honors Retry-After" {
+    provide { radio.platform.Native, std.sys.Net.Live, std.sys.Clock.Live } {
+        let bad = mock_listener()?
+        defer std.sys.Net.close_quiet(move bad)
+        let good = mock_listener()?
+        defer std.sys.Net.close_quiet(move good)
+        let d = new(.Some("http://127.0.0.1:${std.sys.Net.local_port(bad)?}"))
+        defer { d.stop() }
+        let good_base = "http://127.0.0.1:${std.sys.Net.local_port(good)?}"
+        d.mirrors.hosts.push(good_base.clone())
+
+        d.search("jazz & soul", .Votes, false)
+        let bad_headers = mock_reply(mut d, bad, "HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?
+        assert bad_headers.starts_with("GET /json/stations/search?")
+        assert bad_headers.contains("name=jazz+%26+soul")
+        let good_headers = mock_reply(mut d, good, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]")?
+        assert good_headers.contains("order=votes&reverse=true")
+        let success = await_events(mut d)?
+        assert success.len() == 1
+        assert success[0] is .SearchResult(stations) && stations.is_empty()
+        assert d.mirrors.hosts[0] == good_base
+
+        d.search("other", .Name, false)
+        let _ = mock_reply(mut d, good, "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 60\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?
+        let limited = await_events(mut d)?
+        assert limited.len() == 1
+        assert limited[0] is .SearchError(message) && message.contains("retry in 60 seconds")
+        d.search("stays limited", .Name, false)
+        let cooldown = d.poll()
+        assert cooldown.len() == 1
+        assert cooldown[0] is .SearchError(message) && message.contains("rate-limiting")
+    }
+}
+
+test "Directory.poll progresses refresh and best-effort click while search is pending" {
+    provide { radio.platform.Native, std.sys.Net.Live, std.sys.Clock.Live } {
+        let listener = mock_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let d = new(.Some("http://127.0.0.1:${std.sys.Net.local_port(listener)?}"))
+        defer { d.stop() }
+        d.search("held", .Votes, false)
+        let held = accept_request(mut d, listener)?
+        defer std.sys.Net.close_quiet(move held)
+        assert request_headers(mut d, held)?.contains("name=held")
+
+        let id = "01234567-89ab-cdef-0123-456789abcdef"
+        d.refresh(id)
+        d.click(id)
+        let first = accept_request(mut d, listener)?
+        defer std.sys.Net.close_quiet(move first)
+        let second = accept_request(mut d, listener)?
+        defer std.sys.Net.close_quiet(move second)
+        let first_headers = request_headers(mut d, first)?
+        let second_headers = request_headers(mut d, second)?
+        let refresh_body = r#"[{"stationuuid":"01234567-89ab-cdef-0123-456789abcdef","url":"https://example.com/live"}]"#
+        let refresh_reply = "HTTP/1.1 200 OK\r\nContent-Length: ${refresh_body.len()}\r\nConnection: close\r\n\r\n$refresh_body"
+        let click_reply = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        let refresh_get = "GET /json/stations/byuuid/$id "
+        let click_get = "GET /json/url/$id "
+        if first_headers.starts_with(refresh_get) {
+            assert second_headers.starts_with(click_get)
+            std.sys.Net.send(first, refresh_reply)?
+            std.sys.Net.send(second, click_reply)?
+        } else {
+            assert first_headers.starts_with(click_get)
+            assert second_headers.starts_with(refresh_get)
+            std.sys.Net.send(first, click_reply)?
+            std.sys.Net.send(second, refresh_reply)?
+        }
+        let refresh_events = await_events(mut d)?
+        assert refresh_events.len() == 1
+        assert refresh_events[0] is .Refreshed(.Some(station)) && station.id.id == id
+        assert d.search_request.is_some()
+
+        d.cancel_search()
+        d.refresh("invalid")
+        d.cancel_refresh()
+        d.search("replacement", .Name, false)
+        assert mock_reply(mut d, listener, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]")?.contains("name=replacement")
+        let replacement_events = await_events(mut d)?
+        assert replacement_events.len() == 1
+        assert replacement_events[0] is .SearchResult(stations) && stations.is_empty()
+        assert d.clicks.is_empty()
+    }
+}
+
+test "Directory.search defaults and clamps Retry-After seconds" {
+    provide { radio.platform.Native, std.sys.Net.Live, std.sys.Clock.Live } {
+        let headers: Vec<str> = ["", "Retry-After: Wed, 21 Oct 2037 07:28:00 GMT\r\n", "Retry-After: 0\r\n", "Retry-After: 9999\r\n"]
+        let expected: Vec<u64> = [30, 30, 1, 3600]
+        for i in 0..headers.len() {
+            let listener = mock_listener()?
+            defer std.sys.Net.close_quiet(move listener)
+            let d = new(.Some("http://127.0.0.1:${std.sys.Net.local_port(listener)?}"))
+            defer { d.stop() }
+            d.search("jazz", .Votes, false)
+            let _ = mock_reply(mut d, listener, "HTTP/1.1 429 Too Many Requests\r\n${headers[i]}Content-Length: 0\r\nConnection: close\r\n\r\n")?
+            let events = await_events(mut d)?
+            assert events.len() == 1
+            assert events[0] is .SearchError(message) && message.contains("retry in ${expected[i]} seconds")
+        }
+    }
+}
+
+test "Directory searches after a single discovery, adding only valid mirrors" {
+    provide { radio.platform.Native, std.sys.Net.Live, std.sys.Clock.Live } {
+        let listener = mock_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let d = new(.None)
+        defer { d.stop() }
+        let base = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        d.mirrors.hosts = [base.clone()]
+        d.search("jazz", .Votes, false)
+        let servers = r#"[{"name":"mirror-1.api.radio-browser.info"},{"name":"evil.example.com"}]"#
+        let discovery = mock_reply(mut d, listener, "HTTP/1.1 200 OK\r\nContent-Length: ${servers.len()}\r\nConnection: close\r\n\r\n$servers")?
+        assert discovery.starts_with("GET /json/servers ")
+        let empty = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]"
+        assert mock_reply(mut d, listener, empty)?.starts_with("GET /json/stations/search?")
+        let events = await_events(mut d)?
+        assert events.len() == 1
+        assert events[0] is .SearchResult(stations) && stations.is_empty()
+        assert d.mirrors.hosts.len() == 2
+        assert d.mirrors.hosts[0] == base
+        assert d.mirrors.hosts[1] == "https://mirror-1.api.radio-browser.info"
+        d.search("funk", .Votes, false)
+        assert mock_reply(mut d, listener, empty)?.contains("name=funk")
+        let repeated = await_events(mut d)?
+        assert repeated.len() == 1
+        assert repeated[0] is .SearchResult(stations) && stations.is_empty()
+    }
+}

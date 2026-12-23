@@ -1,0 +1,55 @@
+namespace radio.config;
+
+test "TOML config supports Rust defaults, escaped values, and keybinding arrays" {
+    provide { std.sys.Host, radio.platform.Native } {
+        let dir = std.r#test.TempDir.with_prefix("radio-config")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let path = dir.join("config.toml")?
+        let absent = load(path)?
+        assert absent.mpv_path == "mpv"
+        assert absent.audio_meter
+        assert absent.audio_meter_mode == "bands"
+        assert absent.history_limit == 30
+        assert absent.debounce_ms == 350
+        assert absent.accent == "magenta"
+        assert absent.api_base.is_none()
+        assert absent.keybindings.len() == 0
+        let text = """
+        # Every setting is optional.
+        mpv_path = "/opt/Radio Player/mpv"
+        audio_meter = false
+        audio_meter_mode = 'loudness'
+        history_limit = 1_000
+        debounce_ms = 50
+        api_base = "https://example.com/browser"
+        accent = "cyan"
+        [keybindings]
+        favorite = ["\\u2605", "x",]
+        remove = []
+        """
+        std.sys.write_text(path, text)?
+        let config = load(path)?
+        assert config.mpv_path == "/opt/Radio Player/mpv"
+        assert !config.audio_meter
+        assert config.audio_meter_mode == "loudness"
+        assert config.history_limit == 1000
+        assert config.debounce_ms == 50
+        assert config.api_base == Option<str>.Some("https://example.com/browser")
+        assert config.accent == "cyan"
+        let keys = config.keybindings.get("favorite")?
+        assert keys[0] == "★"
+        assert keys[1] == "x"
+        assert config.keybindings.get("remove")?.is_empty()
+    }
+}
+
+test "TOML config rejects unknown settings, incorrect types, and invalid ranges" {
+    provide { radio.platform.Native } {
+        for text in ["unknown = true", "history_limit = 0", "debounce_ms = 5001", "accent = 'purple'",
+                     "mpv_path = false", "api_base = 'http://example.com'", "audio_meter_mode = 'linear'",
+                     "keybindings = { favorite = [1] }", "audio_meter = true\naudio_meter = false"] {
+            let error = try { parse(text, "test.toml")?; "" } catch { Error { text } => text }
+            assert !error.is_empty()
+        }
+    }
+}

@@ -1,0 +1,199 @@
+namespace radio.view
+
+priv fn screen_line(frame: str, row: u64) -> str {
+    let marker = "\x1b[${row + 1};1H"
+    let start = (frame.find(marker) ?? frame.len()) + marker.len()
+    if start > frame.len() { return "" }
+    let end = frame.find_from("\x1b[${row + 2};1H", start) ?? frame.len()
+    radio.model.clean(frame[start..end])
+}
+
+priv fn jazz_station() -> radio.model.Station {
+    radio.model.Station {
+        id: radio.model.StationId { source: "custom", id: "jazz" },
+        name: "Jazz radio",
+        url: "https://example.com/live",
+        countrycode: "US",
+        country: "Obsolete name",
+        codec: "AAC",
+        bitrate: 128,
+        votes: .Some(12345),
+        clicks: .Some(67890),
+    }
+}
+
+test "draw keeps full width, tabs, and the help hint; tiny terminals show the resize notice" {
+    let v = View { help_hint: "H", tabs_focus: true }
+    let widths: [u64; 5] = [36, 60, 85, 120, 160]
+    for width in widths {
+        let frame = draw(v, width, 35)
+        let header = screen_line(frame, 0)
+        assert std.text.str_width(header) == width
+        assert header.starts_with(" INTERSTELLAR FM ")
+        assert header.ends_with("H help ")
+        assert screen_line(frame, 1) == " 1 Saved │ 2 History │ 3 Search"
+        assert frame.contains("\x1b[0;35;1;4m1 Saved")
+        let filter = screen_line(frame, 3)
+        let table = screen_line(frame, 6)
+        assert filter.starts_with("┌ Filter Saved ") && filter.ends_with("┐")
+        assert table.starts_with("┌ Saved (0) ") && table.ends_with("┐")
+        assert std.text.str_width(filter) == width
+        assert std.text.str_width(table) == width
+    }
+    let tiny = draw(v, 15, 5)
+    assert screen_line(tiny, 0) == "Interstellar FM"
+    assert screen_line(tiny, 1) == "Resize terminal"
+    assert !tiny.contains("Saved")
+    assert draw(v, 0, 22).is_empty()
+}
+
+test "draw shows compact responsive columns and exact details, preferring country codes" {
+    let station = jazz_station()
+    let v = View { stations: [station.clone()] }
+    let widths: [u64; 8] = [120, 85, 84, 70, 69, 60, 59, 36]
+    for width in widths {
+        let frame = draw(v, width, 35)
+        let header = screen_line(frame, 7)
+        let row = screen_line(frame, 9)
+        assert header.contains("Station") && header.contains("Votes")
+        assert row.contains("Jazz radio") && row.contains("12k")
+        assert !row.contains("Obsolete name") && !row.contains("AAC")
+        assert header.contains("Country") == (width >= 70)
+        assert row.contains("US") == (width >= 70)
+        assert header.contains("Clicks") == (width >= 60)
+        assert row.contains("68k") == (width >= 60)
+        assert header.contains("Bitrate") == (width >= 85)
+        assert row.contains("128 kbps") == (width >= 85)
+        assert row.ends_with("│")
+    }
+    v.mode = "details"
+    v.modal_station = .Some(station.clone())
+    let details = draw(v, 120, 35)
+    assert screen_line(details, 9).contains("Station details · Esc close")
+    assert screen_line(details, 10).contains("Country: US")
+    assert details.contains("12,345") && details.contains("67,890")
+    assert details.contains("Codec: AAC · 128 kbps")
+    station.countrycode = ""
+    station.country = "The United States"
+    let legacy = draw(View { stations: [station] }, 120, 35)
+    assert screen_line(legacy, 9).contains("The United States")
+}
+
+test "count handles rounding boundaries and missing counts" {
+    assert count(.None) == "—"
+    assert count(.Some(999)) == "999"
+    assert count(.Some(1049)) == "1k"
+    assert count(.Some(1050)) == "1.1k"
+    assert count(.Some(9999)) == "10k"
+    assert count(.Some(999499)) == "999k"
+    assert count(.Some(999500)) == "1m"
+    assert count(.Some(1234567890)) == "1.2b"
+    assert count(.Some(std.u64.MAX)) == "18446744t"
+    assert exact_count(.None) == "—"
+    assert exact_count(.Some(0)) == "0"
+    assert exact_count(.Some(std.u64.MAX)) == "18,446,744,073,709,551,615"
+}
+
+test "draw uses the meter only while playing and aligns the station and message" {
+    let s = jazz_station()
+    let v = View { playback: "PLAYING", current: .Some(s), metadata: "Track", muted: true, station_name: "Renamed radio" }
+    for meter in ["", "▂▄▅··", "⣿·⣤"] {
+        v.meter = meter.clone()
+        let frame = draw(v, 60, 22)
+        assert frame.contains("\x1b[0;32;1m")
+        let row = screen_line(frame, 19)
+        let glyph = if meter.is_empty() { "▶" } else { meter.clone() }
+        assert row.starts_with("│$glyph${std.text.repeat(" ", 7 - std.text.str_width(glyph))}Renamed radio")
+        assert screen_line(frame, 20).starts_with("│Track · Volume 70% (muted)")
+        assert screen_line(frame, 21).starts_with("└")
+    }
+    v.playback = "PAUSED"
+    v.message = "Favorite saved"
+    let paused = draw(v, 60, 22)
+    assert paused.contains("\x1b[0;33;1mⅡ")
+    assert !paused.contains("⣿")
+    assert screen_line(paused, 18).starts_with("│Ⅱ      Renamed radio")
+    let message = screen_line(paused, 21)
+    assert message.trim() == "Favorite saved"
+    assert std.text.str_width(message) == 60
+}
+
+test "draw scrolls the selected station into view and combines playing and saved styles" {
+    let stations: Vec<radio.model.Station> = []
+    for i in 0..15 {
+        stations.push(radio.model.Station {
+            id: radio.model.StationId { source: "custom", id: "$i" },
+            name: "Station $i",
+            url: "https://example.com/$i",
+        })
+    }
+    let current = stations[14].clone()
+    let id = current.id.clone()
+    let v = View { stations, selected: 14, current: .Some(current), saved_ids: [id] }
+    let frame = draw(v, 36, 18)
+    assert screen_line(frame, 9).contains("Station 11")
+    assert !screen_line(frame, 13).contains("Station 14")
+    assert screen_line(frame, 12).starts_with("│>* Station 14")
+    assert frame.contains("\x1b[0;32;100;1m>* Station 14")
+    v.selected = 1
+    v.offset = 11
+    assert screen_line(draw(v, 36, 18), 9).contains("Station 1 ")
+}
+
+test "draw clips inputs on grapheme boundaries and leaves room for the editing cursor" {
+    let v = View { filter: "01234界aaaaaaaaaaaaaaaaaaaaaaaaa👩‍🚀xyz", mode: "editing" }
+    let frame = draw(v, 36, 18)
+    let row = screen_line(frame, 4)
+    assert row.starts_with("│4界")
+    assert row.contains("👩‍🚀xyz▏")
+    assert row.ends_with("│")
+    assert std.text.str_width(row) == 36
+    for y in 0..18 {
+        assert std.text.str_width(screen_line(frame, y)) <= 36
+    }
+}
+
+test "draw names Search and discovery separately and cleans displayed input" {
+    let v = View { section: 2, sort: "Click trend", accent: "cyan", filter: "界", searching: true, reversed: true }
+    let discovery = draw(v, 85, 22)
+    assert discovery.contains("\x1b[0;36;1m3 Search")
+    assert screen_line(discovery, 3).starts_with("┌ Search · Click trend (reversed) · searching… ")
+    assert screen_line(discovery, 6).starts_with("┌ Discover stations (0) ")
+    assert screen_line(discovery, 9).contains("Contacting Radio Browser…")
+    v.filter = "\x1b[31m界j\x1b[0m\n"
+    v.searching = false
+    let results = draw(v, 85, 22)
+    assert screen_line(results, 4).starts_with("│界j ")
+    assert screen_line(results, 6).starts_with("┌ Search (0) ")
+    assert screen_line(results, 9).contains("No results. Type / to search, or r to retry.")
+    assert !results.contains("\x1b[31m")
+}
+
+test "draw renders Help, Confirm, Add, and Import overlays instead of their covered background" {
+    let s = jazz_station()
+    let v = View { mode: "help", help: ["First", "Second"], help_scroll: 1 }
+    let help = draw(v, 85, 35)
+    assert screen_line(help, 1).contains("Controls · j/k scroll · Esc close")
+    assert screen_line(help, 2).contains("Second")
+    assert !help.contains("First")
+    v.mode = "confirm"
+    v.modal_station = .Some(s.clone())
+    let confirm = draw(v, 85, 35)
+    assert confirm.contains("Remove Jazz radio from Saved?")
+    assert confirm.contains("y / Enter remove · n / Esc cancel")
+    v.mode = "add"
+    v.source = "https://example.com/example.pls"
+    let add = draw(v, 85, 35)
+    assert add.contains("Add favorite")
+    assert screen_line(add, 13).contains("https://example.com/example.pls▏")
+    v.busy = true
+    let busy = draw(v, 85, 35)
+    assert busy.contains("Reading playlist… Esc cancels")
+    assert !busy.contains("▏")
+    v.mode = "import"
+    v.entries = [s]
+    v.checked = [true]
+    let preview = draw(v, 85, 35)
+    assert preview.contains("\x1b[0;100m> [x] Jazz radio · https://example.com/live")
+    assert preview.contains("Duplicates are skipped. Saving does not autoplay.")
+}

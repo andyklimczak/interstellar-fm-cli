@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Capture the real TUI in xterm on a private Xvfb display.
 
-Requires: cargo build --release; Python 3, mpv, Xvfb, xterm, xdotool, ImageMagick.
+Requires: blood build -o target/interstellarfm-cli; Python 3, mpv, Xvfb, xterm, xdotool, ImageMagick.
 Fetches public stations from Radio Browser, uses temporary config/data, and plays
 real streams through mpv's null audio output. Your own library is never opened.
 """
@@ -41,10 +41,11 @@ def stations(query, limit):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, default=ROOT / "docs/screenshots")
+    parser.add_argument("--binary", type=Path, default=ROOT / "target/interstellarfm-cli")
     args = parser.parse_args()
-    binary = ROOT / "target/release/interstellarfm-cli"
+    binary = args.binary.resolve()
     if not binary.is_file():
-        raise SystemExit("Run cargo build --release first")
+        raise SystemExit("Run blood build -o target/interstellarfm-cli first")
     for command in ["mpv", "Xvfb", "xterm", "xdotool", "magick"]:
         if not shutil.which(command):
             raise SystemExit(f"Missing screenshot dependency: {command}")

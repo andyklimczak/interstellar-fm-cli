@@ -1,2 +1,4 @@
+/.blood/
 /target/
+/interstellarfm-cli
 *.log

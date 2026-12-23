@@ -1,63 +1,39 @@
-name: Rust CI
+name: Blood CI
 
 on:
   push:
-    branches: [master]
+    branches: [blood-port]
   pull_request:
-    branches: [master]
+    branches: [blood-port]
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: rust-ci-${{ github.event.pull_request.number || github.ref }}
+  group: blood-ci-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
-  fmt:
-    name: Formatting
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt
-      - run: cargo fmt --all --check
-
-  clippy:
-    name: Clippy
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo clippy --locked --all-targets -- -D warnings
-
   test:
-    name: Tests and release build
+    name: Build and test the Blood port
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo test --locked --all-targets
-      - run: cargo build --locked --release
-
-  smoke:
-    name: Playback smoke test
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - name: Install audio test dependencies
-        run: sudo apt-get update && sudo apt-get install -y mpv ffmpeg
-      - run: cargo build --locked
+      - name: Install system and audio test dependencies
+        run: sudo apt-get update && sudo apt-get install -y clang libcurl4-openssl-dev mpv ffmpeg
+      - name: Install Blood
+        shell: bash
+        run: |
+          version=$(awk -F '"' '$1 ~ /^[[:space:]]*toolchain:/ {print $2}' package.blood)
+          curl --proto '=https' -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v${version}/tools/install/install.sh" -o "$RUNNER_TEMP/install-blood.sh"
+          sh "$RUNNER_TEMP/install-blood.sh" --version "$version" --repo anomalyco/blood
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - run: blood pkg fetch
+      - run: blood test
+      - run: blood check
+      - run: blood lint
+      - run: blood build -o target/interstellarfm-cli
       - run: python3 scripts/smoke-test.py --codecs
+      - run: python3 scripts/smoke-test.py --meter-mode loudness

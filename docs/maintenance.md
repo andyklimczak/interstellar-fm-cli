@@ -1,6 +1,9 @@
 # Repository automation
 
-## Dependabot
+## Dependabot on `master`
+
+The Dependabot policy and auto-merge below apply to the Rust default branch, not to
+`blood-port`.
 
 [`.github/dependabot.yml`](../.github/dependabot.yml) checks Cargo dependencies and
 GitHub Actions every Monday at 09:00 UTC, targeting `master`. Minor/patch updates
@@ -47,12 +50,9 @@ fixing the secret, rerun the failed auto-merge job. A newer PR head needs a fres
 passing CI run before it can merge. Auto-merge runs skipped after ordinary pushes
 to `master` are expected: only successful Dependabot PR CI runs qualify.
 
-## Rust CI
+## Blood CI
 
-[`.github/workflows/ci.yml`](../.github/workflows/ci.yml) runs on pushes and PRs:
-formatting, Clippy with warnings denied, locked tests/release build, the local
-MP3/AAC/Ogg/HLS playback smoke test. Public radio search tests and README screenshot
-capture remain opt-in, not CI requirements.
-
-If renaming **Rust CI** or its workflow path, also update the auto-merge trigger and
-policy check so CI gating remains effective.
+[`.github/workflows/ci.yml`](../.github/workflows/ci.yml) uses the pinned Blood
+compiler and package lockfile. It runs the unit tests, `blood check`, `blood lint`,
+a native build, and local MP3/AAC/Ogg/HLS plus loudness-meter smoke tests. It does not
+make public Radio Browser requests or update screenshots.

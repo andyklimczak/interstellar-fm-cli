@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Opt-in Linux TUI/playback smoke test; uses local HTTP and mpv's null audio output.
 
-Run after cargo build: python3 scripts/smoke-test.py
+Run after blood build -o target/interstellarfm-cli: python3 scripts/smoke-test.py
 No public radio server, speakers, or changes to your normal library are needed.
 """
 import argparse
@@ -26,16 +26,18 @@ import time
 import wave
 from urllib.parse import urlsplit
 
-BINARY = Path(__file__).resolve().parents[1] / "target/debug/interstellarfm-cli"
+BINARY = Path(__file__).resolve().parents[1] / "target/interstellarfm-cli"
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--codecs", action="store_true", help="Also test MP3, AAC, Ogg, and HLS (requires ffmpeg)")
     parser.add_argument("--meter-mode", choices=["bands", "loudness"], default="bands")
+    parser.add_argument("--binary", type=Path, default=BINARY, help="Test an alternate build")
     args = parser.parse_args()
-    if not BINARY.exists():
-        raise SystemExit("Run cargo build first")
+    binary = args.binary.resolve()
+    if not binary.is_file():
+        raise SystemExit("Run blood build -o target/interstellarfm-cli first")
     mpv = shutil.which("mpv")
     if not mpv:
         raise SystemExit("Install mpv first")
@@ -109,7 +111,7 @@ def main():
         pid, fd = pty.fork()
         if pid == 0:
             os.environ["TERM"] = "xterm-256color"
-            os.execv(str(BINARY), [str(BINARY), "--offline", "--data-dir", str(root / "data"), "--config", str(config)])
+            os.execv(str(binary), [str(binary), "--offline", "--data-dir", str(root / "data"), "--config", str(config)])
         fcntl.ioctl(fd, 0x5414, struct.pack("HHHH", 32, 110, 0, 0))  # TIOCSWINSZ
         exited = False
 
@@ -171,10 +173,14 @@ def main():
             send("p")
             wait_for(lambda: len(library().get("history", [])) == 1, "successful mpv playback/history")
             assert len(library()["favorites"]) == 1
+            check_cmd = [str(binary), "--check", "--data-dir", str(root / "data"), "--config", str(config)]
+            locked = subprocess.run(check_cmd, capture_output=True, text=True, timeout=5)
+            assert locked.returncode != 0 and "Another Interstellar FM instance" in locked.stderr
             quiet, loud = ("⣀", "⣿") if args.meter_mode == "bands" else ("▂", "█")
             wait_for(lambda: quiet.encode() in transcript, "quiet tone registers on the audio meter")
             wait_for(lambda: loud.encode() in transcript, "loud tone fills the audio meter")
             first_player = latest_player_pid()
+            first_play = library()["history"]
             send("p")
             wait_for(lambda: "Ⅱ".encode() in transcript, "pause indicator")
             wait_for(lambda: not Path(f"/proc/{first_player}").exists(), "pause disconnects mpv")
@@ -192,7 +198,7 @@ def main():
             wait_for(lambda: player_property("mute") is True, "mute")
             send("m")
             wait_for(lambda: player_property("mute") is False, "unmute")
-            assert len(library()["history"]) == 1
+            assert library()["history"] == first_play, "going live should not re-record playback"
             send("d")
             send("n")
             assert len(library()["favorites"]) == 1
@@ -241,7 +247,7 @@ def main():
                     break
                 pump(0.1)
             assert exited, "TUI did not exit"
-            check = subprocess.run([str(BINARY), "--check", "--data-dir", str(root / "data"), "--config", str(config)], capture_output=True, text=True, check=True)
+            check = subprocess.run(check_cmd, capture_output=True, text=True, check=True, timeout=5)
             assert f"{6 if args.codecs else 2} favorites, {5 if args.codecs else 1} history entries" in check.stdout
             assert library()["volume"] == 75
             for player_pid in (root / "player-pids").read_text().splitlines():

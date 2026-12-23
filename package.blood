@@ -1,0 +1,16 @@
+Package {
+    name: "radio"
+    entry: "radio.main"
+    src: "blood"
+    toolchain: "0.0.19"
+    deps: [Dep { name: "toml", source: .Blood, caps: [] }]
+    ffi: Ffi {
+        symbols: ["radio_platform_*"]
+        common: Link {
+            c_sources: ["native/platform.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-pthread"]
+            libs: ["curl"]
+            ld_flags: ["-pthread"]
+        }
+    }
+}

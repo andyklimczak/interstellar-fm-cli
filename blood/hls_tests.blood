@@ -1,0 +1,29 @@
+namespace radio.hls
+
+test "HLS reads a station name from a CRLF manifest" {
+    let parsed = parse("#EXTM3U\r\n#EXT-X-KAST-STATION-NAME:Café \"DnB\", Live\r\n#EXTINF:6.0,\r\nseg00373.ts\r\n")
+    assert parsed.is_some()
+    if parsed is .Some(metadata) {
+        assert metadata.station_name == "Café \"DnB\", Live"
+        assert metadata.track == ""
+    }
+}
+
+test "HLS reads the last Kast range including quoted commas and a BOM" {
+    let text = "\u{feff}#EXTM3U\r\n#EXT-X-DATERANGE:CLASS=\"com.kast.nowplaying\",X-TITLE=\"Old Mix\"\r\n#EXT-X-DATERANGE: X-TITLE=\"Atmospheric DnB, Vol. 1\",X-ARTIST=\"DRIIA\",CLASS=\"com.kast.nowplaying\",DURATION=3579.384\r\n#EXT-X-DATERANGE:CLASS=\"other\",X-TITLE=\"Ad\"\r\n"
+    let parsed = parse(text)
+    assert parsed.is_some()
+    if parsed is .Some(metadata) {
+        assert metadata.track == "DRIIA — Atmospheric DnB, Vol. 1"
+    }
+}
+
+test "HLS cleans fields, ignores malformed attributes and can clear a title" {
+    let parsed = parse("#EXTM3U\n#EXT-X-KAST-STATION-NAME: \u{1b}[31mNew Café\u{1b}[0m \u{7}\n#EXT-X-DATERANGE:CLASS=\"com.kast.nowplaying\",X-TITLE=\"Old Mix\"\n#EXT-X-DATERANGE:CLASS=\"com.kast.nowplaying\",X-TITLE=\"Bad\"junk\n")
+    assert parsed.is_some()
+    if parsed is .Some(metadata) {
+        assert metadata.station_name == "New Café"
+        assert metadata.track == ""
+    }
+    assert parse("<html>Server error</html>").is_none()
+}

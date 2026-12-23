@@ -1,0 +1,590 @@
+namespace radio.player
+
+// Only the analysis branch is downmixed and split; playback keeps the original audio.
+priv const BAND_FILTER: str = r"@meter:lavfi=[asplit=2[out][analysis];[analysis]aformat=sample_rates=24000:channel_layouts=mono,asetnsamples=n=3600:p=0,acrossover=split='200 2500'[bass][mids][treble];[bass][mids][treble]amerge=inputs=3,ametadata=mode=delete,astats=metadata=1:reset=1:measure_perchannel=RMS_level:measure_overall=none,ametadata=mode=print:file='pipe\:1':direct=1,anullsink]"
+priv const LOUDNESS_FILTER: str = "@meter:lavfi=[astats=metadata=1:reset=1:measure_perchannel=none:measure_overall=RMS_level]"
+priv const SOCKET_NAME: str = "mpv.sock"
+
+pub enum Event {
+    Started,
+    Buffering(bool),
+    StationName(str),
+    Metadata(str),
+    AudioLevel(str),
+    Failed(str),
+}
+
+@derive(Copy, Eq)
+priv enum Meter { Off, Bands, Loudness }
+
+@derive(Copy)
+priv struct BandFrame {
+    bass: Option<f64> = .None,
+    mids: Option<f64> = .None,
+    treble: Option<f64> = .None,
+}
+
+priv struct PlaybackMetadata {
+    is_hls: bool = false,
+    media_title: str = "",
+    tag_title: str = "",
+    hls_track: str = "",
+    station_name: str = "",
+    displayed: str = "",
+}
+
+pub struct Player {
+    priv pid: i32 = -1,
+    priv dir: str = "",
+    priv ipc: i32 = -1,
+    priv band_output: i32 = -1,
+    priv ipc_buffer: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv band_buffer: str = "",
+    priv url: str = "",
+    priv volume: u8 = 0,
+    priv muted: bool = false,
+    priv controls_dirty: bool = false,
+    priv started: bool = false,
+    priv buffering: bool = false,
+    priv deadline: u64 = 0,
+    priv next_request: u64 = 0,
+    priv metadata: PlaybackMetadata = PlaybackMetadata {},
+    priv hls_request: u64 = 0,
+    priv next_hls: u64 = 0,
+    priv meter: Meter = .Off,
+    priv meter_enabled: bool = false,
+    priv meter_setup: u64 = 0,
+    priv meter_request: u64 = 0,
+    priv next_meter: u64 = 0,
+    priv band_frame: BandFrame = BandFrame {},
+    priv latest_bands: str = "",
+}
+
+pub fn new() -> Player {
+    Player {}
+}
+
+pub fn Player.start(mut player: Player, path: str, url: str, volume: u8, muted: bool, meter: str) -> str needs { radio.platform.Native } {
+    // Each playback owns a fresh mpv child, with no old IPC events or stream buffers.
+    player.stop()
+    let stream = radio.playlist.stream_url(url)
+    if stream.is_empty() {
+        return "Enter a complete HTTP or HTTPS stream URL"
+    }
+    player.meter = match meter {
+        "" => .Off,
+        "bands" => .Bands,
+        "loudness" => .Loudness,
+        _ => return "Invalid audio meter mode",
+    }
+    player.dir = radio.platform.temp_dir()
+    if player.dir.is_empty() {
+        return "Cannot create the mpv IPC directory"
+    }
+    let socket = std.path.join(player.dir, SOCKET_NAME)
+    let args: Vec<str> = [
+        "--no-config", "--load-scripts=no", "--ytdl=no", "--idle=yes", "--no-video",
+        "--audio-display=no", "--input-terminal=no", "--terminal=no", "--load-unsafe-playlists=no",
+        // Allow HLS segment requests without allowing non-network references.
+        "--access-references=yes", "--demuxer-lavf-o=protocol_whitelist=[http,https,tcp,tls,crypto,httpproxy]",
+        "--network-timeout=10", "--input-ipc-server=$socket",
+    ]
+    let child = radio.platform.spawn(path, args, player.meter == .Bands)
+    if child.pid < 0 {
+        player.stop()
+        return "Cannot start mpv. Install mpv or set mpv_path in config.toml"
+    }
+    player.pid = child.pid
+    player.band_output = child.output
+    player.url = stream
+    player.volume = volume
+    player.muted = muted
+    player.deadline = radio.platform.now_ms() + 5000
+    ""
+}
+
+pub fn Player.stop(mut player: Player) needs { radio.platform.Native } {
+    if player.hls_request != 0 {
+        radio.platform.http_close(player.hls_request)
+    }
+    if player.ipc >= 0 {
+        radio.platform.close_fd(player.ipc)
+    }
+    if player.band_output >= 0 {
+        radio.platform.close_fd(player.band_output)
+    }
+    if player.pid >= 0 {
+        radio.platform.child_stop(player.pid)
+    }
+    if !player.dir.is_empty() {
+        radio.platform.remove_temp(player.dir, SOCKET_NAME)
+    }
+    player = new()
+}
+
+pub fn Player.set_volume(mut player: Player, volume: u8) {
+    player.volume = volume
+    player.controls_dirty = true
+}
+
+pub fn Player.set_mute(mut player: Player, muted: bool) {
+    player.muted = muted
+    player.controls_dirty = true
+}
+
+pub fn Player.poll(mut player: Player) -> Vec<Event> needs { radio.platform.Native } {
+    let events: Vec<Event> = []
+    if player.pid >= 0 {
+        let error = player.poll_active(mut events)
+        if !error.is_empty() {
+            player.stop()
+            events.push(.Failed(error))
+        }
+    }
+    events
+}
+
+priv fn Player.poll_active(mut player: Player, mut events: Vec<Event>) -> str needs { radio.platform.Native } {
+    let now = radio.platform.now_ms()
+    let status = radio.platform.child_status(player.pid)
+    if status != -1 {
+        player.pid = -1
+        if player.ipc < 0 {
+            return "mpv exited during startup: $status"
+        }
+        return "mpv exited: $status"
+    }
+    if player.ipc < 0 {
+        player.ipc = radio.platform.connect_unix(std.path.join(player.dir, SOCKET_NAME))
+        if player.ipc < 0 {
+            if now >= player.deadline {
+                return "mpv IPC socket did not become ready"
+            }
+            return ""
+        }
+        if !player.configure() {
+            return "Cannot write mpv IPC command"
+        }
+        player.deadline = now + 30000
+    }
+    let error = player.read_ipc(mut events)
+    if !error.is_empty() {
+        return error
+    }
+    if !player.started && now >= player.deadline {
+        return "Stream did not start within 30 seconds"
+    }
+    if player.controls_dirty && !player.send_controls() {
+        return "Cannot write mpv IPC command"
+    }
+    player.read_bands(mut events)
+    if player.started && player.metadata.is_hls {
+        player.poll_hls(now, mut events)
+    }
+    if player.meter_enabled && player.started && !player.buffering && player.meter_request == 0 && now >= player.next_meter {
+        player.next_meter = now + 150
+        if player.meter == .Bands && !player.latest_bands.is_empty() {
+            events.push(.AudioLevel(std.mem.take(mut player.latest_bands)))
+        } else if player.meter == .Loudness {
+            player.meter_request = player.command("[\"get_property\",\"af-metadata/meter\"]")
+            if player.meter_request == 0 {
+                return "Cannot write mpv IPC command"
+            }
+        }
+    }
+    ""
+}
+
+priv fn Player.poll_hls(mut player: Player, now: u64, mut events: Vec<Event>) needs { radio.platform.Native } {
+    if player.hls_request == 0 {
+        if now >= player.next_hls {
+            // Fetch only the station manifest, not its variants or segments.
+            player.hls_request = radio.platform.http_start(player.url, 1048576, 8000)
+            player.next_hls = now + 5000
+        }
+        return
+    }
+    if !radio.platform.http_ready(player.hls_request) {
+        return
+    }
+    let response = radio.platform.http_result(player.hls_request)
+    radio.platform.http_close(player.hls_request)
+    player.hls_request = 0
+    player.next_hls = now + 5000
+    if !response.error.is_empty() || response.status < 200 || response.status >= 300 {
+        return
+    }
+    let .Some(update) = radio.hls.parse(response.body) else { return }
+    player.metadata.hls_track = update.track.clone()
+    if player.metadata.station_name != update.station_name {
+        player.metadata.station_name = update.station_name.clone()
+        events.push(.StationName(update.station_name.clone()))
+    }
+    player.metadata.publish_title(mut events)
+}
+
+priv fn Player.command(mut player: Player, command: str) -> u64 needs { radio.platform.Native } {
+    player.next_request += 1
+    let id = player.next_request
+    if !radio.platform.write_fd(player.ipc, "{\"command\":$command,\"request_id\":$id}\n") {
+        return 0
+    }
+    id
+}
+
+priv fn Player.send_controls(mut player: Player) -> bool needs { radio.platform.Native } {
+    let volume = player.volume.to_u64()
+    let mute = if player.muted { "true" } else { "false" }
+    player.controls_dirty = false
+    player.command("[\"set_property\",\"volume\",$volume]") != 0 && player.command("[\"set_property\",\"mute\",$mute]") != 0
+}
+
+priv fn Player.configure(mut player: Player) -> bool needs { radio.platform.Native } {
+    let properties = ["paused-for-cache", "metadata", "media-title", "file-format"]
+    for i in 0..properties.len() {
+        let property = properties[i]
+        if player.command("[\"observe_property\",${i + 1},\"$property\"]") == 0 {
+            return false
+        }
+    }
+    if !player.send_controls() {
+        return false
+    }
+    if player.meter != .Off {
+        let filter = std.json.encode(if player.meter == .Bands { BAND_FILTER } else { LOUDNESS_FILTER })
+        player.meter_setup = player.command("[\"af\",\"add\",$filter]")
+        if player.meter_setup == 0 {
+            return false
+        }
+    }
+    let url = std.json.encode(player.url)
+    player.command("[\"loadfile\",$url,\"replace\"]") != 0
+}
+
+priv fn Player.read_ipc(mut player: Player, mut events: Vec<Event>) -> str needs { radio.platform.Native } {
+    // IPC reads can split UTF-8; validate only after assembling a complete line.
+    let result = radio.platform.read_fd_bytes(player.ipc)
+    let error = player.consume_ipc(result.data.view_of(), mut events)
+    if !error.is_empty() {
+        return error
+    }
+    if result.closed {
+        return "mpv disconnected; press Enter to retry"
+    }
+    ""
+}
+
+priv fn Player.consume_ipc(mut player: Player, chunk: [u8], mut events: Vec<Event>) -> str {
+    if chunk.len() == 0 {
+        return ""
+    }
+    let pending = std.mem.replace(mut player.ipc_buffer, std.bytes.Bytes.new())
+    pending.push_bytes(chunk)
+    let offset: u64 = 0
+    while offset < pending.len() {
+        let end = std.bytes.find_byte(pending, offset, pending.len(), 10)
+        if end == pending.len() {
+            break
+        }
+        let error = player.handle_ipc(pending.view_range(offset, end), mut events)
+        if !error.is_empty() {
+            return error
+        }
+        offset = end + 1
+    }
+    if pending.len() - offset > 1048576 {
+        return "mpv IPC response exceeds 1 MiB"
+    }
+    if offset == 0 {
+        player.ipc_buffer = pending
+    } else {
+        player.ipc_buffer.push_bytes(pending.view_range(offset, pending.len()))
+    }
+    ""
+}
+
+priv fn Player.handle_ipc(mut player: Player, line: [u8], mut events: Vec<Event>) -> str {
+    let cursor = std.json.Cursor.new(line)
+    let has_document = (cursor.next_doc() ?? return "Invalid mpv IPC response").is_some()
+    if !has_document || !cursor.at_end() {
+        return "Invalid mpv IPC response"
+    }
+    let value = std.json.Cursor.new(line)
+    let request = value.u64_or("request_id", 0) ?? 0
+    let error = value.str_or("error", "") ?? ""
+    if request != 0 && request == player.meter_setup {
+        player.meter_setup = 0
+        player.meter_enabled = error == "success"
+        return ""
+    }
+    if request != 0 && request == player.meter_request {
+        player.meter_request = 0
+        if !player.buffering {
+            events.push(.AudioLevel(loudness_response(value, error)))
+        }
+        return ""
+    }
+    if !error.is_empty() && error != "success" {
+        return "mpv: $error"
+    }
+    let event = value.str_or("event", "") ?? ""
+    match event {
+        "playback-restart" => {
+            if !player.started {
+                player.started = true
+                events.push(.Started)
+            }
+        },
+        "end-file" => {
+            let reason = value.str_or("reason", "unknown") ?? "unknown"
+            let detail = value.str_or("file_error", "press Enter to retry") ?? "press Enter to retry"
+            return "Stream ended ($reason): $detail"
+        },
+        "property-change" => {
+            if player.metadata.property_change(value) is .Some(buffering) {
+                player.buffering = buffering
+                if buffering {
+                    player.latest_bands = ""
+                }
+                events.push(.Buffering(buffering))
+            }
+        },
+        _ => {},
+    }
+    if player.started {
+        player.metadata.publish_title(mut events)
+    }
+    ""
+}
+
+priv fn clean_title(data: std.json.Cursor) -> str {
+    let text = data.as_str() ?? return ""
+    radio.model.clean(text).trim()
+}
+
+priv fn PlaybackMetadata.property_change(mut metadata: PlaybackMetadata, value: std.json.Cursor) -> Option<bool> {
+    let name = value.str_or("name", "") ?? ""
+    let data = value.field("data") ?? std.json.Cursor.new([])
+    match name {
+        "paused-for-cache" => {
+            let paused = data.as_bool() ?? return .None
+            return .Some(paused)
+        },
+        "file-format" => metadata.is_hls = (data.as_str() ?? "") == "hls",
+        "media-title" => metadata.media_title = clean_title(data),
+        "metadata" => {
+            metadata.tag_title = ""
+            for key in ["icy-title", "title", "TITLE"] {
+                let field = data.field(key) ?? continue
+                let title = clean_title(field)
+                if !title.is_empty() {
+                    metadata.tag_title = title
+                    break
+                }
+            }
+        },
+        _ => {},
+    }
+    .None
+}
+
+priv fn PlaybackMetadata.publish_title(mut metadata: PlaybackMetadata, mut events: Vec<Event>) {
+    let title = if !metadata.hls_track.is_empty() {
+        metadata.hls_track.clone()
+    } else if !metadata.tag_title.is_empty() {
+        metadata.tag_title.clone()
+    } else if !metadata.is_hls {
+        metadata.media_title.clone()
+    } else {
+        ""
+    }
+    if title != metadata.displayed {
+        metadata.displayed = title.clone()
+        events.push(.Metadata(title))
+    }
+}
+
+priv fn Player.read_bands(mut player: Player, mut events: Vec<Event>) needs { radio.platform.Native } {
+    if player.band_output < 0 {
+        return
+    }
+    let result = radio.platform.read_fd(player.band_output)
+    if !result.data.is_empty() {
+        let pending = std.mem.take(mut player.band_buffer)
+        pending.push(result.data)
+        let offset: u64 = 0
+        while offset < pending.len() {
+            let end = pending.find_from("\n", offset) ?? break
+            let bands = player.band_frame.push_line(pending[offset..end])
+            if !bands.is_empty() && player.started && !player.buffering {
+                player.latest_bands = bands
+            }
+            offset = end + 1
+        }
+        if pending.len() - offset <= 4096 {
+            player.band_buffer = pending[offset..pending.len()].clone()
+        }
+    }
+    if result.closed {
+        radio.platform.close_fd(player.band_output)
+        player.band_output = -1
+        player.latest_bands = ""
+        events.push(.AudioLevel(""))
+    }
+}
+
+priv fn BandFrame.push_line(mut frame: BandFrame, line: str) -> str {
+    if line.starts_with("frame:") {
+        frame = BandFrame {}
+        return ""
+    }
+    let prefix = "lavfi.astats."
+    let separator = ".RMS_level="
+    if !line.starts_with(prefix) {
+        return ""
+    }
+    let split = line.find_from(separator, prefix.len()) ?? return ""
+    let channel = line[prefix.len()..split]
+    let db = parse_db(line[(split + separator.len())..line.len()].trim())
+    match channel {
+        "1" => frame.bass = db,
+        "2" => frame.mids = db,
+        "3" => frame.treble = db,
+        _ => return "",
+    }
+    let .Some(bass) = frame.bass else { return "" }
+    let .Some(mids) = frame.mids else { return "" }
+    let .Some(treble) = frame.treble else { return "" }
+    frame = BandFrame {}
+    "${band_bar(bass)}${band_bar(mids)}${band_bar(treble)}"
+}
+
+priv fn parse_db(value: str) -> Option<f64> {
+    if value == "-inf" {
+        return .Some(std.f64.NEG_INFINITY)
+    }
+    let db = std.num.parse_f64(value) ?? return .None
+    if !db.is_finite() {
+        return .None
+    }
+    .Some(db)
+}
+
+priv fn band_bar(db: f64) -> str {
+    let bars = ["·", "⡀", "⣀", "⣄", "⣤", "⣦", "⣶", "⣷", "⣿"]
+    let index = std.num.clamp((db + 54.0) / 5.5, 0.0, 8.0).to_u64()
+    bars[index].clone()
+}
+
+priv fn loudness_response(value: std.json.Cursor, error: str) -> str {
+    if error != "success" {
+        return ""
+    }
+    let data = value.field("data") ?? return ""
+    let text = data.str_or("lavfi.astats.Overall.RMS_level", "") ?? return ""
+    let .Some(db) = parse_db(text) else { return "" }
+    loudness_bar(db)
+}
+
+priv fn loudness_bar(db: f64) -> str {
+    if db >= -12.0 { return "▂▄▅▆█" }
+    if db >= -18.0 { return "▂▄▅▆·" }
+    if db >= -24.0 { return "▂▄▅··" }
+    if db >= -32.0 { return "▂▄···" }
+    if db >= -42.0 { return "▂····" }
+    "·····"
+}
+
+test "mpv IPC publishes playback, buffering, and clean ICY metadata" {
+    let player = new()
+    let events: Vec<Event> = []
+    assert player.handle_ipc("{\"event\":\"property-change\",\"name\":\"metadata\",\"data\":{\"icy-title\":\"  Artist — Track\\u0007  \",\"title\":\"fallback\"}}", mut events) == ""
+    assert player.handle_ipc("{\"event\":\"property-change\",\"name\":\"media-title\",\"data\":\"Radio\"}", mut events) == ""
+    assert events.is_empty()
+    assert player.handle_ipc("{\"event\":\"playback-restart\"}", mut events) == ""
+    assert player.handle_ipc("{\"event\":\"property-change\",\"name\":\"paused-for-cache\",\"data\":true}", mut events) == ""
+    assert player.handle_ipc("{\"event\":\"playback-restart\"}", mut events) == ""
+    assert events.len() == 3
+    assert events[0] is .Started
+    assert events[1] is .Metadata("Artist — Track")
+    assert events[2] is .Buffering(true)
+}
+
+test "mpv IPC frames split UTF-8 and adjacent responses" {
+    let player = new()
+    let events: Vec<Event> = []
+    let wire = "{\"event\":\"playback-restart\"}\n{\"event\":\"property-change\",\"name\":\"media-title\",\"data\":\"Café\"}\n"
+    let bytes = std.bytes.of_str(wire)
+    let split = (wire.find("é") ?? 0) + 1
+    assert player.consume_ipc(bytes[0..split], mut events) == ""
+    assert events.len() == 1
+    assert player.consume_ipc(bytes[split..bytes.len()], mut events) == ""
+    assert events.len() == 2
+    assert events[0] is .Started
+    assert events[1] is .Metadata("Café")
+}
+
+test "mpv HLS suppresses playlist filenames and prefers manifest titles" {
+    let player = new()
+    let events: Vec<Event> = []
+    assert player.handle_ipc("{\"event\":\"property-change\",\"name\":\"media-title\",\"data\":\"index.m3u8\"}", mut events) == ""
+    assert player.handle_ipc("{\"event\":\"property-change\",\"name\":\"file-format\",\"data\":\"hls\"}", mut events) == ""
+    assert player.handle_ipc("{\"event\":\"playback-restart\"}", mut events) == ""
+    assert events.len() == 1
+    player.metadata.hls_track = "Artist — Track"
+    assert player.handle_ipc("{\"event\":\"property-change\",\"name\":\"metadata\",\"data\":{\"title\":\"Embedded title\"}}", mut events) == ""
+    player.metadata.hls_track = ""
+    player.metadata.publish_title(mut events)
+    assert player.handle_ipc("{\"event\":\"property-change\",\"name\":\"metadata\",\"data\":{}}", mut events) == ""
+    assert events.len() == 4
+    assert events[1] is .Metadata("Artist — Track")
+    assert events[2] is .Metadata("Embedded title")
+    assert events[3] is .Metadata("")
+}
+
+test "mpv loudness recognizes silence and clears unavailable samples" {
+    let player = new()
+    let events: Vec<Event> = []
+    player.meter_setup = 7
+    assert player.handle_ipc("{\"request_id\":7,\"error\":\"filter failed\"}", mut events) == ""
+    assert !player.meter_enabled
+    player.meter_setup = 8
+    assert player.handle_ipc("{\"request_id\":8,\"error\":\"success\"}", mut events) == ""
+    assert player.meter_enabled
+    player.meter_request = 9
+    assert player.handle_ipc("{\"request_id\":9,\"error\":\"success\",\"data\":{\"lavfi.astats.Overall.RMS_level\":\"-21.5\"}}", mut events) == ""
+    player.meter_request = 10
+    assert player.handle_ipc("{\"request_id\":10,\"error\":\"success\",\"data\":{\"lavfi.astats.Overall.RMS_level\":\"-inf\"}}", mut events) == ""
+    player.meter_request = 11
+    assert player.handle_ipc("{\"request_id\":11,\"error\":\"property unavailable\"}", mut events) == ""
+    assert events.len() == 3
+    assert events[0] is .AudioLevel("▂▄▅··")
+    assert events[1] is .AudioLevel("·····")
+    assert events[2] is .AudioLevel("")
+    assert parse_db("").is_none()
+    assert parse_db("NaN").is_none()
+    assert parse_db("inf").is_none()
+    assert parse_db("not a number").is_none()
+}
+
+test "mpv finishes a band sample only with all three levels in one frame" {
+    let frame = BandFrame {}
+    assert frame.push_line("frame:0") == ""
+    assert frame.push_line("lavfi.astats.1.RMS_level=-20") == ""
+    assert frame.push_line("lavfi.astats.2.RMS_level=-5") == ""
+    assert frame.push_line("frame:1") == ""
+    assert frame.push_line("lavfi.astats.3.RMS_level=-33") == ""
+    assert frame.push_line("lavfi.astats.1.RMS_level=-inf") == ""
+    assert frame.push_line("lavfi.astats.2.RMS_level=NaN") == ""
+    assert frame.push_line("lavfi.astats.2.RMS_level=-10") == "·⣿⣄"
+    assert frame.push_line("lavfi.astats.1.RMS_level=-20") == ""
+}
+
+test "mpv reports malformed IPC and stream endings" {
+    let player = new()
+    let events: Vec<Event> = []
+    assert player.handle_ipc("{oops}", mut events) == "Invalid mpv IPC response"
+    assert player.handle_ipc("{\"event\":\"end-file\",\"reason\":\"eof\"}", mut events) == "Stream ended (eof): press Enter to retry"
+    assert player.handle_ipc("{\"request_id\":2,\"error\":\"command failed\"}", mut events) == "mpv: command failed"
+    assert events.is_empty()
+}

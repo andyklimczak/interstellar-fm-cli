@@ -6,28 +6,31 @@ URLs/tokens and avoid sharing your library file without checking its contents.
 
 ## Development
 
-Use a current stable Rust toolchain. Run locally with `cargo run`; use
-`--data-dir /tmp/interstellarfm-dev` to keep development data separate:
+Use the Blood toolchain pinned in `package.blood`. Run with an isolated library:
 
 ```bash
-cargo run -- --data-dir /tmp/interstellarfm-dev
-cargo fmt --check
-cargo clippy --locked --all-targets -- -D warnings
-cargo test --locked
+blood pkg fetch
+blood run -- --data-dir /tmp/interstellarfm-dev
+blood test
+blood check
+blood lint
 ```
 
-Default tests do not need public APIs or audio devices. Optional integration checks:
+Application code lives in `blood/`. `native/platform.c` binds POSIX operations and
+libcurl; playback is still handled by mpv via JSON IPC. See [Blood's agent skill](https://github.com/anomalyco/blood/blob/dev/skills/blood/SKILL.md) for the language workflow.
+
+Tests use local fixtures and do not need public APIs or audio devices. To run the
+interactive integration checks:
 
 ```bash
-cargo test live_search -- --ignored  # Public Radio Browser API
-cargo build
+blood build -o target/interstellarfm-cli
 python3 scripts/smoke-test.py        # Real TUI + mpv, local HTTP, silent output
 python3 scripts/smoke-test.py --codecs  # Also MP3/AAC/Ogg/HLS; requires ffmpeg
+python3 scripts/smoke-test.py --meter-mode loudness
 ```
 
-The smoke test uses a temporary library and null audio output. CI runs formatting,
-Clippy, unit tests, and the codec smoke test on Linux. Repository maintainers can
-configure Dependabot's CI-gated merging as described in [Repository automation](docs/maintenance.md).
+CI runs the Blood checks, native build, and mpv smoke tests on Linux. See
+[Repository automation](docs/maintenance.md) for information about the default branch.
 
 ## README screenshots
 
@@ -35,7 +38,7 @@ Install `mpv`, `xorg-server-xvfb`/`xvfb`, `xterm`, `xdotool`, and ImageMagick, p
 a monospace font such as DejaVu Sans Mono. Then run:
 
 ```bash
-cargo build --release
+blood build -o target/interstellarfm-cli
 python3 scripts/screenshots.py
 ```
 

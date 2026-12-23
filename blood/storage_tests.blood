@@ -1,0 +1,65 @@
+namespace radio.model;
+
+test "Rust library schema loads legacy defaults and retains first seen IDs" {
+    provide { std.sys.Host, radio.platform.Native } {
+        let dir = std.r#test.TempDir.with_prefix("radio-rust-library")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let path = dir.join("library.json")?
+        let fixture = """
+        {
+          "volume": 200,
+          "favorites": [
+            {"id":{"source":"radio_browser","id":"directory-1"},"name":"Rádio","url":"https://example.com/live","country":"Germany","votes":0},
+            {"id":{"source":"radio_browser","id":"directory-1"},"name":"Duplicate","url":"https://example.com/duplicate"},
+            {"id":{"source":"custom","id":"0d232d8c-f5d6-4cd0-8502-05aed85fa185"},"name":"FM","url":"https://example.com/fm","countrycode":"GB","playlist_source":"radio.pls"}
+          ],
+          "history": [
+            {"station":{"id":{"source":"radio_browser","id":"directory-1"},"name":"First","url":"https://example.com/live"},"last_played_at":42},
+            {"station":{"id":{"source":"radio_browser","id":"directory-1"},"name":"Duplicate","url":"https://example.com/live"},"last_played_at":20},
+            {"station":{"id":{"source":"radio_browser","id":"directory-2"},"name":"Truncated","url":"https://example.com/other"},"last_played_at":10}
+          ]
+        }
+        """
+        std.sys.write_text(path, fixture)?
+        let library = load_library(dir.path(), 1)?
+        assert library.version == 1
+        assert library.volume == 100
+        assert !library.muted
+        assert library.favorites.len() == 2
+        assert library.favorites[0].country_label() == "Germany"
+        assert library.favorites[0].votes == Option<u64>.Some(0)
+        assert library.favorites[0].clicks.is_none()
+        assert library.favorites[1].playlist_source == Option<str>.Some("radio.pls")
+        assert library.history.len() == 1
+        assert library.history[0].station.name == "First"
+        assert library.history[0].last_played_at == 42
+        save_library(dir.path(), library)?
+        assert std.sys.Fs.read_text(dir.join("library.json.bak")?)? == fixture
+        let saved = std.sys.Fs.read_text(path)?
+        let expected = std.json.Cursor.new(saved).field("favorites")?.index(1)?
+        assert expected.field("id")?.field("source")?.as_str()? == "custom"
+        assert expected.field("id")?.field("id")?.as_str()? == "0d232d8c-f5d6-4cd0-8502-05aed85fa185"
+        assert expected.get_field("country")?.is_none()
+        expected.field("votes")?.as_null()?
+        assert expected.field("countrycode")?.as_str()? == "GB"
+        let reloaded = load_library(dir.path(), 1)?
+        assert reloaded.favorites[1].id == library.favorites[1].id
+    }
+}
+
+test "missing library defaults and corrupt or unsupported files stay untouched" {
+    provide { std.sys.Host, radio.platform.Native } {
+        let dir = std.r#test.TempDir.with_prefix("radio-bad-library")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let path = dir.join("library.json")?
+        let absent = load_library(dir.path(), 30)?
+        assert absent.volume == 70
+        assert absent.favorites.is_empty()
+        for text in ["broken", "{\"version\":2}", "{\"volume\":256}", "{} {}"] {
+            std.sys.write_text(path, text)?
+            let error = try { load_library(dir.path(), 30)?; "" } catch { Error { text } => text }
+            assert !error.is_empty()
+            assert std.sys.Fs.read_text(path)? == text
+        }
+    }
+}

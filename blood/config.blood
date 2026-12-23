@@ -1,0 +1,110 @@
+namespace radio.config;
+
+pub struct Config {
+    pub mpv_path: str = "mpv",
+    pub audio_meter: bool = true,
+    pub audio_meter_mode: str = "bands",
+    pub history_limit: u64 = 30,
+    pub debounce_ms: u64 = 350,
+    pub api_base: Option<str> = .None,
+    pub accent: str = "magenta",
+    pub keybindings: Map<str, Vec<str>> = Map.new(),
+}
+
+pub struct Error {
+    pub text: str,
+}
+
+pub fn defaults() -> Config {
+    Config {}
+}
+
+pub fn load(path: str) -> Config needs { radio.platform.Native } fails { Error } {
+    if !radio.platform.path_exists(path) { return defaults() }
+    let file = radio.platform.read_file(path, std.u64.MAX)
+    if file.closed { fail Error { text: "Cannot read $path" } }
+    parse(file.data, path)?
+}
+
+pub fn user_dir(variable: str, fallback: str) -> str needs { radio.platform.Native } fails { Error } {
+    if radio.platform.env(variable) is .Some(base) { return std.path.join(base, "interstellarfm-cli") }
+    let .Some(home) = radio.platform.env("HOME") else {
+        fail Error { text: "Set HOME or an XDG directory variable" }
+    }
+    std.path.join(std.path.join(home, fallback), "interstellarfm-cli")
+}
+
+priv fn parse(text: str, path: str) -> Config needs { radio.platform.Native } fails { Error } {
+    let value = toml.parse_with(text, toml.Spec.V1_0) catch {
+        toml.Error { line, col, msg, .. } => {
+            fail Error { text: "Invalid config: $path:$line:$col: $msg" }
+        },
+    }
+    let .Table(entries) = value else { fail invalid(path, "expected a table") }
+    let config = defaults()
+    for entry in entries {
+        match entry.key {
+            "mpv_path" => { config.mpv_path = string_value(entry, path)? },
+            "audio_meter" => {
+                let .Bool(enabled) = entry.value else { fail invalid(path, "audio_meter must be a boolean") }
+                config.audio_meter = enabled
+            },
+            "audio_meter_mode" => { config.audio_meter_mode = string_value(entry, path)? },
+            "history_limit" => { config.history_limit = nonnegative_value(entry, path)? },
+            "debounce_ms" => { config.debounce_ms = nonnegative_value(entry, path)? },
+            "api_base" => { config.api_base = .Some(string_value(entry, path)?) },
+            "accent" => { config.accent = string_value(entry, path)? },
+            "keybindings" => { config.keybindings = keybindings(entry.value, path)? },
+            _ => { fail invalid(path, "unknown setting ${entry.key}") },
+        }
+    }
+    if config.history_limit < 1 || config.history_limit > 10000 {
+        fail Error { text: "history_limit must be 1–10000" }
+    }
+    if config.debounce_ms < 50 || config.debounce_ms > 5000 {
+        fail Error { text: "debounce_ms must be 50–5000" }
+    }
+    if config.api_base is .Some(base) {
+        let url = radio.platform.url_join("", base)
+        if !url.starts_with("https://") || radio.platform.url_host(url).is_empty() {
+            fail Error { text: "api_base must use HTTPS" }
+        }
+    }
+    if config.audio_meter_mode != "bands" && config.audio_meter_mode != "loudness" {
+        fail invalid(path, "audio_meter_mode must be bands or loudness")
+    }
+    match config.accent {
+        "magenta" | "cyan" | "green" | "blue" | "yellow" | "red" => (),
+        _ => { fail Error { text: "accent must be magenta, cyan, green, blue, yellow, or red" } },
+    }
+    config
+}
+
+priv fn invalid(path: str, detail: str) -> Error {
+    Error { text: "Invalid config: $path: $detail" }
+}
+
+priv fn string_value(entry: toml.Entry, path: str) -> str fails { Error } {
+    let .Str(value) = entry.value else { fail invalid(path, "${entry.key} must be a string") }
+    value.clone()
+}
+
+priv fn nonnegative_value(entry: toml.Entry, path: str) -> u64 fails { Error } {
+    if entry.value is .Int(value) && value >= 0 { return value.to_u64() }
+    fail invalid(path, "${entry.key} must be a nonnegative integer")
+}
+
+priv fn keybindings(value: toml.Value, path: str) -> Map<str, Vec<str>> fails { Error } {
+    let .Table(entries) = value else { fail invalid(path, "keybindings must be a table") }
+    let map: Map<str, Vec<str>> = Map.new()
+    for entry in entries {
+        let .Array(items) = entry.value else { fail invalid(path, "keybindings.${entry.key} must be an array of strings") }
+        let keys: Vec<str> = []
+        for item in items {
+            let .Str(key) = item else { fail invalid(path, "keybindings.${entry.key} must be an array of strings") }
+            keys.push(key.clone())
+        }
+        map.insert(entry.key.clone(), move keys)
+    }
+    map
+}

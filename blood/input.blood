@@ -1,0 +1,277 @@
+namespace radio.input
+
+pub struct KeyError { pub text: str }
+
+priv struct Binding {
+    name: str
+    label: str
+    defaults: Vec<str>
+}
+
+priv fn bindings() -> Vec<Binding> {
+    [Binding { name: "saved", label: "Saved section", defaults: ["1"] },
+     Binding { name: "history", label: "History section", defaults: ["2"] },
+     Binding { name: "search", label: "Search section", defaults: ["3"] },
+     Binding { name: "focus", label: "Switch tabs / list focus", defaults: ["tab", "shift+tab"] },
+     Binding { name: "previous_tab", label: "Previous tab", defaults: ["left", "h"] },
+     Binding { name: "next_tab", label: "Next tab", defaults: ["right", "l"] },
+     Binding { name: "up", label: "Move up", defaults: ["k", "up"] },
+     Binding { name: "down", label: "Move down", defaults: ["j", "down"] },
+     Binding { name: "top", label: "First row (also gg)", defaults: ["home"] },
+     Binding { name: "bottom", label: "Last row", defaults: ["G", "end"] },
+     Binding { name: "page_up", label: "Page up", defaults: ["pageup"] },
+     Binding { name: "page_down", label: "Page down", defaults: ["pagedown"] },
+     Binding { name: "half_page_up", label: "Half-page up", defaults: ["ctrl+u"] },
+     Binding { name: "half_page_down", label: "Half-page down", defaults: ["ctrl+d"] },
+     Binding { name: "play", label: "Play selected station", defaults: ["enter"] },
+     Binding { name: "favorite", label: "Toggle favorite", defaults: ["f"] },
+     Binding { name: "add", label: "Add stream / .pls", defaults: ["a"] },
+     Binding { name: "remove", label: "Remove favorite (Saved)", defaults: ["d"] },
+     Binding { name: "pause", label: "Pause / go live", defaults: ["p", "space"] },
+     Binding { name: "stop", label: "Stop stream", defaults: ["s"] },
+     Binding { name: "volume_up", label: "Volume up", defaults: ["v", "+", "="] },
+     Binding { name: "volume_down", label: "Volume down", defaults: ["V", "-"] },
+     Binding { name: "mute", label: "Toggle mute", defaults: ["m"] },
+     Binding { name: "filter", label: "Edit search / filter", defaults: ["/"] },
+     Binding { name: "sort", label: "Cycle search sort", defaults: ["o"] },
+     Binding { name: "reverse", label: "Reverse search sort", defaults: ["O"] },
+     Binding { name: "refresh", label: "Refresh search", defaults: ["r"] },
+     Binding { name: "details", label: "Station details", defaults: ["i"] },
+     Binding { name: "help", label: "Help", defaults: ["?"] },
+     Binding { name: "quit", label: "Quit (also Ctrl-c)", defaults: ["q"] }]
+}
+
+pub fn char_count(text: str) -> u64 {
+    let n: u64 = 0
+    for c in text.chars() { n += 1 }
+    n
+}
+
+priv fn normalize(key: str) -> str fails { KeyError } {
+    let name = if key.starts_with("ctrl+") { key[5..].clone() } else { key.clone() }
+    let canonical = match name {
+        "enter" | "space" | "tab" | "shift+tab" | "up" | "down" | "left" | "right" |
+        "home" | "end" | "pageup" | "pagedown" | "delete" | "backspace" => name.clone(),
+        " " => "space",
+        _ => {
+            if char_count(name) != 1 {
+                fail KeyError { text: "Invalid binding ${std.json.encode(key)}; use a character, ctrl+x, or a named key such as enter, space, up, shift+tab" }
+            }
+            name.clone()
+        }
+    }
+    if key.starts_with("ctrl+") && canonical != "shift+tab" { "ctrl+$canonical" } else { canonical }
+}
+
+pub struct Keymap {
+    priv actions: Map<str, str>
+    priv labels: Map<str, Vec<str>>
+}
+
+pub fn keymap(overrides: Map<str, Vec<str>>) -> Keymap fails { KeyError } {
+    let specs = bindings()
+    for name in overrides.keys_view() {
+        let known = for spec in specs {
+            if spec.name == name { break true }
+        } else { false }
+        if !known { fail KeyError { text: "Unknown keybinding action: $name" } }
+    }
+    let actions: Map<str, str> = Map.new()
+    let labels: Map<str, Vec<str>> = Map.new()
+    for spec in specs {
+        let keys = overrides.lookup(spec.name) ?? spec.defaults.clone()
+        for key in keys {
+            let parsed = normalize(key)?
+            if parsed == "g" || parsed == "ctrl+c" { fail KeyError { text: "$key is reserved for gg / Ctrl-c" } }
+            if actions.contains(parsed) {
+                fail KeyError { text: "Conflicting navigation keybinding: $key. Override the old action as well to free this key." }
+            }
+            actions.insert(move parsed, move spec.name.clone())
+        }
+        labels.insert(move spec.name.clone(), move keys)
+    }
+    Keymap { actions, labels }
+}
+
+pub fn Keymap.action(k: Keymap, key: str) -> str { k.actions.lookup(key) ?? "" }
+
+pub fn Keymap.hint(k: Keymap, action: str) -> str {
+    let .Some(keys) = k.labels.get_view(action) else { return "—" }
+    keys.get_cloned(0) ?? "—"
+}
+
+pub fn Keymap.help(k: Keymap) -> Vec<str> {
+    let result: Vec<str> = []
+    for spec in bindings() {
+        let .Some(keys) = k.labels.get_view(spec.name) else { continue }
+        let line = std.text.join(keys, " / ")
+        let n = char_count(line)
+        if n < 22 {
+            for i in n..22 { line.push(" ") }
+        }
+        line.push(" ${spec.label}")
+        result.push(move line)
+    }
+    result
+}
+
+pub enum Input { Key(str), Paste(str) }
+
+pub struct Decoder {
+    priv pending: str = ""
+    priv paste: str = ""
+    priv in_paste: bool = false
+}
+
+pub fn decoder() -> Decoder { Decoder {} }
+
+priv fn escape_key(sequence: str) -> str {
+    match sequence {
+        "\x1b[A" | "\x1bOA" => "up",
+        "\x1b[B" | "\x1bOB" => "down",
+        "\x1b[C" | "\x1bOC" => "right",
+        "\x1b[D" | "\x1bOD" => "left",
+        "\x1b[H" | "\x1bOH" | "\x1b[1~" | "\x1b[7~" => "home",
+        "\x1b[F" | "\x1bOF" | "\x1b[4~" | "\x1b[8~" => "end",
+        "\x1b[3~" => "delete",
+        "\x1b[5~" => "pageup",
+        "\x1b[6~" => "pagedown",
+        "\x1b[Z" => "shift+tab",
+        _ => "",
+    }
+}
+
+priv fn Decoder.add_paste(mut d: Decoder, text: str) {
+    // The editor accepts at most 8192 Unicode scalars per paste, at most four bytes each.
+    if d.paste.len() < 32768 {
+        let cap = text.floor_char_boundary(std.num.min(text.len(), 32768 - d.paste.len()))
+        d.paste.push(text[0..cap])
+    }
+}
+
+/// Decode a terminal read. An idle read resolves a standalone Escape, while a partial bracketed
+/// paste remains buffered until its closing marker arrives.
+pub fn Decoder.feed(mut d: Decoder, chunk: str) -> Vec<Input> {
+    d.pending.push(chunk)
+    let text = std.mem.take(mut d.pending)
+    let i: u64 = 0
+    let events: Vec<Input> = []
+    let closing = "\x1b[201~"
+    while i < text.len() {
+        if d.in_paste {
+            let end = text.find_from(closing, i) ?? text.len()
+            if end < text.len() {
+                d.add_paste(text[i..end])
+                events.push(Input.Paste(std.mem.take(mut d.paste)))
+                d.in_paste = false
+                i = end + closing.len()
+                continue
+            }
+            let cut = text.len()
+            for n in 1..std.num.min(closing.len(), text.len() - i + 1) {
+                let at = text.len() - n
+                if text.byte(at) == 27 && closing.starts_with(text[at..]) { cut = at; break }
+            }
+            d.add_paste(text[i..cut])
+            d.pending = text[cut..].clone()
+            break
+        }
+        let b = text.byte(i)
+        if b == 27 {
+            if i + 1 == text.len() {
+                if chunk.is_empty() { events.push(Input.Key("esc")) }
+                else { d.pending = text[i..].clone() }
+                break
+            }
+            let prefix = text.byte(i + 1)
+            if prefix == '[' || prefix == 'O' {
+                let end = i + 2
+                while end < text.len() && (text.byte(end) < 64 || text.byte(end) > 126) { end += 1 }
+                if end >= text.len() {
+                    if !chunk.is_empty() && end - i < 32 { d.pending = text[i..].clone() }
+                    break
+                }
+                let sequence = text[i..end + 1]
+                if sequence == "\x1b[200~" { d.in_paste = true }
+                else {
+                    let key = escape_key(sequence)
+                    if !key.is_empty() { events.push(Input.Key(key)) }
+                }
+                i = end + 1
+            } else if prefix == 27 || prefix < 32 {
+                events.push(Input.Key("esc"))
+                i += 1
+            } else {
+                // Alt+character (unmapped by this app).
+                let decoded = std.text.decode_char(text, i + 1)
+                i += 1 + decoded.len
+            }
+        } else if b < 32 || b == 127 {
+            let key = match b {
+                '\r' | '\n' => "enter",
+                '\t' => "tab",
+                8 | 127 => "backspace",
+                _ => if b > 0 && b <= 26 { "ctrl+${std.text.from_scalar((b + 96).to_u32())}" } else { "" },
+            }
+            if !key.is_empty() { events.push(Input.Key(key)) }
+            i += 1
+        } else {
+            let decoded = std.text.decode_char(text, i)
+            let next = i + decoded.len
+            let key = if b == ' ' { "space" } else { text[i..next].clone() }
+            events.push(Input.Key(key))
+            i = next
+        }
+    }
+    events
+}
+
+pub fn edit(mut value: str, key: str) -> bool {
+    if key == "ctrl+u" { value = ""; return true }
+    if key == "backspace" {
+        if value.is_empty() { return false }
+        let end = std.text.char_start_before(value, value.len())
+        value = value[0..end].clone()
+        return true
+    }
+    if value.len() >= 8192 { return false }
+    if key == "space" { value.push(" "); return true }
+    if char_count(key) == 1 && key.byte(0) >= 32 && key.byte(0) != 127 {
+        value.push(key)
+        return true
+    }
+    false
+}
+
+test "remapping replaces defaults and detects reserved and overlapping keys" {
+    let overrides: Map<str, Vec<str>> = Map.new()
+    overrides.insert("favorite", ["x"])
+    let map = keymap(overrides)?
+    assert map.action("x") == "favorite"
+    assert map.action("f") == ""
+    overrides.insert("favorite", ["q"])
+    assert (try keymap(overrides)).is_err()
+    overrides.insert("favorite", ["g"])
+    assert (try keymap(overrides)).is_err()
+}
+
+test "arrows and split bracketed paste do not run shortcuts" {
+    let d = decoder()
+    assert d.feed("\x1b[").is_empty()
+    let arrows = d.feed("A")
+    assert arrows[0] is .Key(k) && k == "up"
+    assert d.feed("\x1b[200~q好\x1b[20").is_empty()
+    let paste = d.feed("1~\t")
+    assert paste.len() == 2
+    assert paste[0] is .Paste(p) && p == "q好"
+    assert paste[1] is .Key(k) && k == "tab"
+    assert d.feed("\x1b").is_empty()
+    let escaped = d.feed("")
+    assert escaped[0] is .Key(k) && k == "esc"
+}
+
+test "backspace removes one scalar" {
+    let key = "東京"
+    assert edit(mut key, "backspace")
+    assert key == "東"
+}

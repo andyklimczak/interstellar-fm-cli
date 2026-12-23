@@ -1,0 +1,177 @@
+namespace radio.playlist;
+
+priv const MAX_BYTES: u64 = 1048576
+priv const MAX_ENTRIES: u64 = 500
+priv const REQUEST_TIMEOUT_MS: u64 = 8000
+
+pub struct Error {
+    pub text: str,
+}
+
+priv enum Source {
+    Direct(str),
+    Remote(u64),
+    Local,
+    Failed(str),
+    Done,
+}
+
+pub struct Import {
+    priv source: str,
+    priv name: str,
+    priv pending: Source,
+}
+
+pub fn stream_url(value: str) -> str needs { radio.platform.Native } {
+    let url = radio.platform.url_join("", value.trim())
+    if !(url.starts_with("http://") || url.starts_with("https://")) || radio.platform.url_host(url).is_empty() {
+        return ""
+    }
+    let end = url.find("#") ?? url.len()
+    url[0..end].clone()
+}
+
+pub fn is_pls(url: str) -> bool {
+    let scheme_end = url.find("://") ?? url.len()
+    if scheme_end == url.len() { return false }
+    let end = std.num.min(url.find("?") ?? url.len(), url.find("#") ?? url.len())
+    if scheme_end + 3 >= end { return false }
+    let path = url.find_from("/", scheme_end + 3) ?? end
+    path < end && end - path >= 4 && has_pls_suffix(url, end)
+}
+
+priv fn has_pls_suffix(text: str, end: u64) -> bool {
+    text.byte(end - 4) == '.' && std.text.ascii_lower(text.byte(end - 3)) == 'p'
+        && std.text.ascii_lower(text.byte(end - 2)) == 'l' && std.text.ascii_lower(text.byte(end - 1)) == 's'
+}
+
+pub fn begin(source: str, name: str) -> Import needs { radio.platform.Native } {
+    let trimmed = source.trim()
+    let url = stream_url(trimmed)
+    let pending = if !url.is_empty() {
+        if is_pls(url) {
+            let handle = radio.platform.http_start(url, MAX_BYTES, REQUEST_TIMEOUT_MS)
+            if handle == 0 { Source.Failed("Cannot start playlist request") } else { Source.Remote(handle) }
+        } else {
+            Source.Direct(url)
+        }
+    } else if trimmed.contains("://") {
+        Source.Failed("Only HTTP/HTTPS URLs or local .pls files are supported")
+    } else {
+        Source.Local
+    }
+    Import { source: trimmed, name: name.clone(), pending }
+}
+
+pub fn Import.poll(import: Import) -> bool needs { radio.platform.Native } {
+    if import.pending is .Remote(handle) { return radio.platform.http_ready(handle) }
+    true
+}
+
+pub fn Import.finish(mut import: Import) -> Vec<radio.model.Station> needs { radio.platform.Native } fails { Error } {
+    if !import.poll() { fail Error { text: "Playlist import is still running" } }
+    let pending = std.mem.replace(mut import.pending, Source.Done)
+    match pending {
+        .Direct(url) => [radio.model.custom(url, import.name, .None)],
+        .Remote(handle) => {
+            defer { radio.platform.http_close(handle) }
+            let response = radio.platform.http_result(handle)
+            if !response.error.is_empty() { fail Error { text: response.error.clone() } }
+            if response.status >= 400 && response.status < 600 {
+                fail Error { text: "Playlist request returned HTTP ${response.status}" }
+            }
+            parse(response.body, .Some(response.url.clone()), import.source, import.name)?
+        },
+        .Local => load_local(import.source, import.name)?,
+        .Failed(text) => { fail Error { text } },
+        .Done => { fail Error { text: "Playlist import is no longer active" } },
+    }
+}
+
+pub fn Import.cancel(mut import: Import) needs { radio.platform.Native } {
+    if import.pending is .Remote(handle) { radio.platform.http_close(handle) }
+    import.pending = .Done
+}
+
+priv fn load_local(source: str, name: str) -> Vec<radio.model.Station> needs { radio.platform.Native } fails { Error } {
+    let path = if source.starts_with("~/") {
+        let .Some(home) = radio.platform.env("HOME") else { fail Error { text: "HOME is unset" } }
+        std.path.join(home, source[2..].clone())
+    } else {
+        source.clone()
+    }
+    let filename_start = try { path.rfind("/")? + 1 } catch { std.NotFound { .. } => 0 }
+    if path.len() - filename_start <= 4 || !has_pls_suffix(path, path.len()) {
+        fail Error { text: "Enter an HTTP/HTTPS stream URL or a .pls file path" }
+    }
+    if !radio.platform.path_exists(path) { fail Error { text: "Cannot read $path" } }
+    if !radio.platform.regular_file(path) { fail Error { text: "Playlist must be a regular file" } }
+    let file = radio.platform.read_file_lossy(path, MAX_BYTES + 1)
+    if file.closed { fail Error { text: "Cannot read $path or playlist exceeds 1 MiB" } }
+    parse(file.data, .None, source, name)?
+}
+
+priv fn index_of(key: str, prefix: str) -> Option<u64> {
+    if !key.starts_with(prefix) { return .None }
+    let suffix = key[prefix.len()..]
+    let digits = if suffix.starts_with("+") { suffix[1..] } else { suffix }
+    if digits.is_empty() { return .None }
+    for i in 0..digits.len() {
+        let b = digits.byte(i)
+        if b < '0' || b > '9' { return .None }
+    }
+    let index = std.num.parse_u64(digits) catch { std.Malformed { .. } => { return .None }, std.Overflow => { return .None } }
+    if index > std.u32.MAX.to_u64() { return .None }
+    .Some(index)
+}
+
+pub fn parse(text: str, base: Option<str>, source: str, name: str) -> Vec<radio.model.Station> needs { radio.platform.Native } fails { Error } {
+    if text.len() > MAX_BYTES { fail Error { text: "Playlist exceeds 1 MiB" } }
+    let start: u64 = 0
+    while text[start..].starts_with("\u{feff}") { start += 3 }
+    let files: Map<u64, str> = Map.new()
+    let titles: Map<u64, str> = Map.new()
+    let in_playlist = false
+    for raw_line in text[start..].lines() {
+        let line = raw_line.trim()
+        if line.is_empty() || line.starts_with(";") || line.starts_with("#") { continue }
+        if line.starts_with("[") {
+            in_playlist = std.text.ascii_lower_str(line) == "[playlist]"
+            continue
+        }
+        if !in_playlist { continue }
+        let equals = line.find("=") ?? line.len()
+        if equals == line.len() { continue }
+        let key = std.text.ascii_lower_str(line[0..equals].trim())
+        let value = line[(equals + 1)..].trim()
+        if index_of(key, "file") is .Some(index) && index > 0 {
+            files.insert(index, move value)
+        } else if index_of(key, "title") is .Some(index) {
+            titles.insert(index, move value)
+        }
+        if files.len() > MAX_ENTRIES || titles.len() > MAX_ENTRIES {
+            fail Error { text: "Playlist exceeds $MAX_ENTRIES entries" }
+        }
+    }
+    let entries: Vec<radio.model.Station> = []
+    let indices: Vec<u64> = []
+    for index in files.keys_view() { indices.push(index) }
+    indices.sort()
+    for index in indices {
+        let .Some(value) = files.lookup(index) else { continue }
+        let url = if base is .Some(base_url) { stream_url(radio.platform.url_join(base_url, value)) } else { stream_url(value) }
+        if url.is_empty() || is_pls(url) { continue }
+        let seen = for entry in entries {
+            if entry.url == url { break true }
+        } else { false }
+        if seen { continue }
+        let title = titles.lookup(index) ?? ""
+        entries.push(radio.model.custom(url, title, .Some(source.clone())))
+    }
+    if entries.is_empty() {
+        fail Error { text: "No supported streams found. PLS needs [playlist] and FileN=HTTP(S) entries; nested .pls/local media are not supported" }
+    }
+    let override_name = name.trim()
+    if entries.len() == 1 && !override_name.is_empty() { entries[0].name = radio.model.clean(override_name) }
+    entries
+}

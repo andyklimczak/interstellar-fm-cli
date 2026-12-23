@@ -30,14 +30,19 @@ Captured from the running app with public stations in an isolated demo library.
 
 ## Install and run
 
-Requires **Linux**, a current stable [Rust toolchain](https://rustup.rs/), and
-[mpv](https://mpv.io/) in your `PATH` (`sudo pacman -S mpv` or `sudo apt install mpv`).
+This branch is the **Blood** port. It uses the same config and library files as the
+Rust version on `master`.
+
+Requires **Linux**, [Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19),
+Clang 16+, libcurl development headers, and [mpv](https://mpv.io/) on your `PATH`.
+On Debian/Ubuntu, the system packages are `clang libcurl4-openssl-dev mpv`.
 
 Build from a checkout and copy the binary to a standard user-local location:
 
 ```bash
-cargo build --release --locked
-install -Dm755 target/release/interstellarfm-cli "$HOME/.local/bin/interstellarfm-cli"
+blood pkg fetch
+blood build -o target/interstellarfm-cli
+install -Dm755 target/interstellarfm-cli "$HOME/.local/bin/interstellarfm-cli"
 ```
 
 Add these lines to `~/.bashrc` (Bash) or `~/.zshrc` (Zsh), then open a new terminal:
@@ -54,9 +59,8 @@ fish_add_path "$HOME/.local/bin"
 alias --save ifm interstellarfm-cli
 ```
 
-Launch with **`ifm`** or `interstellarfm-cli`. Alternatively,
-`cargo install --locked --path .` installs to `~/.cargo/bin`.
-Run without installing: `cargo run --release`.
+Launch with **`ifm`** or `interstellarfm-cli`. To run without installing,
+use `blood run` or `./target/interstellarfm-cli`.
 
 ## Controls
 

@@ -1,0 +1,342 @@
+namespace radio
+
+priv const HELP: str = """
+Internet radio in your terminal — Saved, History, and Radio Browser search
+
+Usage: interstellarfm-cli [OPTIONS]
+
+Options:
+      --data-dir <DATA_DIR>  Override the library directory (also useful for testing an isolated instance)
+      --config <CONFIG>      Override the TOML configuration file
+      --offline              Disable Radio Browser requests; custom streams and playlist imports still work
+      --check                Check configuration, library, and mpv without opening the TUI
+  -h, --help                 Print help
+  -V, --version              Print version
+"""
+
+priv struct Args {
+    data_dir: Option<str> = .None
+    config: Option<str> = .None
+    offline: bool = false
+    check: bool = false
+    help: bool = false
+    version: bool = false
+}
+
+priv struct ArgError { text: str }
+
+priv fn parse_args(args: Vec<str>) -> Args fails { ArgError } {
+    let parsed = Args {}
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "-h" || arg == "--help" { parsed.help = true; break }
+        if arg == "-V" || arg == "--version" { parsed.version = true; break }
+        if arg == "--check" && !parsed.check { parsed.check = true }
+        else if arg == "--offline" && !parsed.offline { parsed.offline = true }
+        else if arg == "--" && i + 1 == args.len() { break }
+        else if arg == "--data-dir" || arg.starts_with("--data-dir=") || arg == "--config" || arg.starts_with("--config=") {
+            let at = arg.find("=") ?? arg.len()
+            let flag = arg[0..at]
+            let is_config = flag == "--config"
+            if (is_config && parsed.config.is_some()) || (!is_config && parsed.data_dir.is_some()) {
+                fail ArgError { text: "the argument '$flag' cannot be used multiple times" }
+            }
+            let value = ""
+            if at < arg.len() { value = arg[at + 1..].clone() }
+            else {
+                i += 1
+                if i >= args.len() || args[i].starts_with("-") {
+                    fail ArgError { text: "a value is required for '$flag' but none was supplied" }
+                }
+                value = args[i].clone()
+            }
+            if is_config { parsed.config = .Some(value) } else { parsed.data_dir = .Some(value) }
+        } else if arg == "--check" || arg == "--offline" {
+            fail ArgError { text: "the argument '$arg' cannot be used multiple times" }
+        } else { fail ArgError { text: "unexpected argument '$arg' found" } }
+        i += 1
+    }
+    parsed
+}
+
+priv struct Engine {
+    player: radio.player.Player
+    directory: radio.directory.Directory
+    pending: Option<radio.playlist.Import> = .None
+    offline: bool
+    recorded: bool = false
+    started: bool = false
+    retries: u64 = 0
+    retry_due: u64 = 0
+}
+
+priv fn Engine.stop_retry(mut e: Engine) needs { radio.platform.Native } {
+    e.retry_due = 0
+    e.directory.cancel_refresh()
+}
+
+priv fn Engine.stop_import(mut e: Engine) needs { radio.platform.Native } {
+    if std.mem.take(mut e.pending) is .Some(pending) { pending.cancel() }
+}
+
+priv fn Engine.shutdown(mut e: Engine) needs { radio.platform.Native } {
+    e.stop_import()
+    e.directory.stop()
+    e.player.stop()
+}
+
+priv fn clear_now_playing(mut a: App) {
+    a.meter = ""
+    a.station_name = ""
+    a.metadata = ""
+}
+
+priv fn Engine.disconnect(mut e: Engine, mut a: App, state: str) needs { radio.platform.Native } {
+    e.stop_retry()
+    e.player.stop()
+    e.started = false
+    a.playback = state.clone()
+    clear_now_playing(mut a)
+}
+
+priv fn Engine.start(mut e: Engine, mut a: App) needs { radio.platform.Native } {
+    e.started = false
+    if a.current is .Some(station) {
+        a.playback = "CONNECTING"
+        clear_now_playing(mut a)
+        let meter = if a.config.audio_meter { a.config.audio_meter_mode.clone() } else { "" }
+        let error = e.player.start(a.config.mpv_path, station.url, a.library.volume, a.library.muted, meter)
+        if !error.is_empty() { e.failure(mut a, error) }
+    }
+}
+
+priv fn Engine.restart(mut e: Engine, mut a: App) needs { radio.platform.Native } {
+    e.stop_retry()
+    e.retries = 0
+    e.start(mut a)
+}
+
+priv fn Engine.failure(mut e: Engine, mut a: App, error: str) needs { radio.platform.Native } {
+    a.meter = ""
+    a.message = radio.model.clean(error)
+    e.started = false
+    if e.retries < 2 && !error.contains("Cannot start mpv") {
+        e.retries += 1
+        a.playback = "RECONNECTING ${e.retries}/2"
+        if e.retries == 1 && !e.offline && a.current is .Some(station) && station.id.source == "radio_browser" {
+            e.directory.refresh(station.id.id)
+        } else { e.retry_due = radio.platform.now_ms() + 1000 * e.retries }
+    } else { a.playback = "ERROR" }
+}
+
+priv fn Engine.search(mut e: Engine, mut a: App) needs { radio.platform.Native } {
+    if e.offline {
+        a.search_error("Radio Browser is disabled (--offline). Press a to add a stream or local .pls.")
+    } else { e.directory.search(a.query, a.sort, a.reversed) }
+}
+
+priv fn Engine.effect(mut e: Engine, mut a: App, move effect: Effect) -> bool needs { radio.platform.Native } {
+    match effect {
+        .None => (),
+        .Quit => return true,
+        .Search => e.search(mut a),
+        .CancelImport => e.stop_import(),
+        .Import => {
+            e.stop_import()
+            e.pending = .Some(radio.playlist.begin(a.source, a.name))
+        },
+        .Play(station) => {
+            let resume = a.playback == "PAUSED" && a.current is .Some(current) && current.id == station.id
+            if !resume { e.recorded = false; a.current = .Some(station) }
+            e.restart(mut a)
+        },
+        .Pause => {
+            if a.current.is_some() {
+                match a.playback {
+                    "PAUSED" => e.restart(mut a),
+                    "STOPPED" | "ERROR" => { e.recorded = false; e.restart(mut a) },
+                    _ => e.disconnect(mut a, "PAUSED"),
+                }
+            }
+        },
+        .Stop => e.disconnect(mut a, "STOPPED"),
+        .Volume => e.player.set_volume(a.library.volume),
+        .Mute => e.player.set_mute(a.library.muted),
+    }
+    false
+}
+
+priv fn Engine.play_event(mut e: Engine, mut a: App, move event: radio.player.Event) needs { radio.platform.Native } {
+    match event {
+        .Started => {
+            e.started = true
+            a.playback = "PLAYING"
+            if !e.recorded && a.current is .Some(station) {
+                e.recorded = true
+                if !e.offline && station.id.source == "radio_browser" { e.directory.click(station.id.id) }
+                a.record(move station.clone())
+            }
+        },
+        .Buffering(value) => {
+            if e.started {
+                a.playback = if value { "BUFFERING" } else { "PLAYING" }
+                if value { a.meter = "" }
+            }
+        },
+        .StationName(name) => {
+            if a.current is .Some(station) && station.uses_default_custom_name() { a.station_name = name }
+        },
+        .Metadata(text) => a.metadata = text,
+        .AudioLevel(meter) => { if a.playback == "PLAYING" { a.meter = meter } },
+        .Failed(error) => e.failure(mut a, error),
+    }
+}
+
+priv fn refresh_station(mut station: radio.model.Station, fresh: radio.model.Station) -> bool {
+    if station.id != fresh.id { return false }
+    station.url = fresh.url.clone()
+    let _ = station.update_metadata_from(fresh)
+    true
+}
+
+priv fn Engine.tick(mut e: Engine, mut a: App, now: u64) needs { radio.platform.Native } {
+    if a.search_due != 0 && now >= a.search_due {
+        a.search_due = 0
+        e.search(mut a)
+    }
+    if e.retry_due != 0 && now >= e.retry_due {
+        e.retry_due = 0
+        e.start(mut a)
+    }
+    if std.mem.take(mut e.pending) is .Some(pending) {
+        if pending.poll() {
+            let result = try pending.finish()
+            pending.cancel()
+            match result {
+                .Ok(stations) => a.import_success(move stations),
+                .Err(error) => a.import_error(error.text),
+            }
+        } else { e.pending = .Some(pending) }
+    }
+    let directory_events = e.directory.poll()
+    for event in move directory_events {
+        match event {
+            .SearchResult(stations) => a.search_success(move stations),
+            .SearchError(error) => a.search_error(error),
+            .Refreshed(result) => {
+                if result is .Some(station) {
+                    for saved in mut a.library.favorites { if refresh_station(mut saved, station) { a.dirty = true } }
+                    for entry in mut a.library.history { if refresh_station(mut entry.station, station) { a.dirty = true } }
+                    a.current = .Some(station)
+                }
+                e.retry_due = now + 1000
+            },
+        }
+    }
+    let player_events = e.player.poll()
+    for event in move player_events { e.play_event(mut a, move event) }
+}
+
+priv fn show_check(config: radio.config.Config, library: radio.model.Library, path: str, dir: str) -> u8 needs { radio.platform.Native, std.sys.Process, std.sys.Stdio } {
+    let defaults = if radio.platform.path_exists(path) { "" } else { " (defaults)" }
+    radio.platform.terminal_write("Config: $path$defaults\nLibrary: $dir (${library.favorites.len()} favorites, ${library.history.len()} history entries)\n")
+    let cmd = std.sys.command(config.mpv_path)
+    std.sys.arg(mut cmd, "--version")
+    let output = std.sys.run_bytes(cmd, 65536) catch { std.sys.IoError { .. } => {
+        return report("mpv not found; install mpv or set mpv_path in config.toml")
+    } }
+    if !(output.status is .Code(0)) { return report("mpv --version failed") }
+    let banner = std.text.from_utf8(output.stdout) ?? "mpv found"
+    let end = banner.find("\n") ?? banner.len()
+    radio.platform.terminal_write("${banner[0..end]}\n")
+    0
+}
+
+priv fn run_tui(mut app: App, mut engine: Engine, dir: str) -> u8 needs { radio.platform.Native, std.sys.Stdio } {
+    if !radio.platform.terminal_interactive() { return report("Run interstellarfm-cli in an interactive terminal (or use --check)") }
+    if !radio.platform.terminal_enter() { return report("Cannot enter terminal raw mode") }
+    radio.platform.terminal_write("\x1b[?1049h\x1b[?2004h\x1b[?25l\x1b[2J")
+    defer {
+        engine.shutdown()
+        radio.platform.terminal_write("\x1b[0m\x1b[?2004l\x1b[?1049l\x1b[?25h")
+        radio.platform.terminal_leave()
+    }
+    let decoder = radio.input.decoder()
+    let previous = ""
+    while !radio.platform.interrupted() {
+        let frame = app.frame(radio.platform.terminal_width(), radio.platform.terminal_height())
+        if frame != previous { radio.platform.terminal_write(frame); previous = frame }
+        let input = decoder.feed(radio.platform.terminal_read(40))
+        let now = radio.platform.now_ms()
+        let quit = for event in move input {
+            match event {
+                .Key(key) => {
+                    let effect = app.key(key, now)
+                    if engine.effect(mut app, move effect) { break true }
+                },
+                .Paste(text) => app.paste(text, now),
+            }
+        } else { false }
+        if quit || radio.platform.interrupted() { break }
+        engine.tick(mut app, now)
+        if app.dirty {
+            app.dirty = false
+            radio.model.save_library(dir, app.library) catch { radio.model.Error { text } => {
+                app.message = "Could not save library: ${radio.model.clean(text)}"
+            } }
+        }
+    }
+    0
+}
+
+priv fn report(problem: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("Error: $problem")
+    1
+}
+
+priv fn run() -> u8 needs { radio.platform.Native, std.sys.Env, std.sys.Stdio, std.sys.Process } {
+    let options = parse_args(std.os.args()) catch { ArgError { text } => {
+        std.sys.Stdio.eprintln("error: $text\n\nUsage: interstellarfm-cli [OPTIONS]\n\nFor more information, try '--help'.")
+        return 2
+    } }
+    if options.help { radio.platform.terminal_write("$HELP\n"); return 0 }
+    if options.version { radio.platform.terminal_write("interstellarfm-cli 0.1.0\n"); return 0 }
+    let config_path = if options.config is .Some(path) {
+        if !radio.platform.regular_file(path) { return report("Configuration file not found: $path") }
+        path
+    } else {
+        let path = radio.config.user_dir("XDG_CONFIG_HOME", ".config") catch { radio.config.Error { text } => { return report(text) } }
+        std.path.join(path, "config.toml")
+    }
+    let config = radio.config.load(config_path) catch { radio.config.Error { text } => { return report(text) } }
+    let keys = radio.input.keymap(config.keybindings) catch { radio.input.KeyError { text } => { return report(text) } }
+    let dir = if options.data_dir is .Some(path) { path }
+              else { radio.config.user_dir("XDG_DATA_HOME", ".local/share") catch { radio.config.Error { text } => { return report(text) } } }
+    if !radio.platform.make_dir_all(dir) { return report("Cannot create $dir") }
+    let lock = radio.platform.lock(std.path.join(dir, "instance.lock"))
+    if lock < 0 { return report("Another Interstellar FM instance is using this data directory") }
+    defer radio.platform.close_fd(lock)
+    let library = radio.model.load_library(dir, config.history_limit) catch { radio.model.Error { text } => { return report(text) } }
+    if options.check { return show_check(config, library, config_path, dir) }
+    let engine = Engine { player: radio.player.new(), directory: radio.directory.new(config.api_base), offline: options.offline }
+    let app = App.make(move config, move keys, move library)
+    let status = run_tui(mut app, mut engine, dir)
+    if status != 0 { return status }
+    radio.model.save_library(dir, app.library) catch { radio.model.Error { text } => {
+        return report("Library was not saved: $text")
+    } }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { radio.platform.Native, std.sys.Host } { run() }
+}
+
+test "command line accepts isolated paths and rejects duplicate flags" {
+    let opts = parse_args(["--config=demo.toml", "--data-dir", "/tmp/radio", "--check", "--offline"])?
+    assert opts.config == .Some("demo.toml")
+    assert opts.data_dir == .Some("/tmp/radio")
+    assert opts.check && opts.offline
+    assert (try parse_args(["--check", "--check"])).is_err()
+}

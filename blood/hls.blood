@@ -1,0 +1,83 @@
+namespace radio.hls
+
+pub struct Metadata {
+    pub station_name: str = "",
+    pub track: str = "",
+}
+
+pub fn parse(text: str) -> Option<Metadata> {
+    let start: u64 = 0
+    while text[start..text.len()].starts_with("\u{feff}") {
+        start += 3
+    }
+    let lines = text[start..text.len()].lines()
+    if lines.is_empty() || lines[0] != "#EXTM3U" {
+        return .None
+    }
+    let metadata = Metadata {}
+    let station_tag = "#EXT-X-KAST-STATION-NAME:"
+    let range_tag = "#EXT-X-DATERANGE:"
+    for i in 1..lines.len() {
+        let line = lines[i]
+        if line.starts_with(station_tag) {
+            metadata.station_name = clean_field(line[station_tag.len()..line.len()])
+        } else if line.starts_with(range_tag) {
+            if range_track(line[range_tag.len()..line.len()]) is .Some(track) {
+                // The last Kast range in the manifest wins, even if it clears the track.
+                metadata.track = track
+            }
+        }
+    }
+    .Some(metadata)
+}
+
+priv fn clean_field(value: str) -> str {
+    radio.model.clean(value).trim()
+}
+
+priv fn range_track(attrs: str) -> Option<str> {
+    let class = ""
+    let title = ""
+    let artist = ""
+    let i: u64 = 0
+    while i < attrs.len() {
+        let eq = attrs.find_from("=", i) ?? break
+        let key = attrs[i..eq].trim()
+        if key.is_empty() || key.contains(",") {
+            break
+        }
+        let tail = std.text.trim_start_view(attrs[(eq + 1)..attrs.len()])
+        let start: u64 = if tail.starts_with("\"") { 1 } else { 0 }
+        let end = if start == 1 {
+            tail.find_from("\"", 1) ?? break
+        } else {
+            tail.find(",") ?? tail.len()
+        }
+        let rest = std.text.trim_start_view(tail[(end + start)..tail.len()])
+        if !rest.is_empty() && !rest.starts_with(",") {
+            break
+        }
+        let value = tail[start..end]
+        if key == "CLASS" {
+            class = value.clone()
+        } else if key == "X-TITLE" {
+            title = clean_field(value)
+        } else if key == "X-ARTIST" {
+            artist = clean_field(value)
+        }
+        if rest.is_empty() {
+            break
+        }
+        i = attrs.len() - rest.len() + 1
+    }
+    if class != "com.kast.nowplaying" {
+        return .None
+    }
+    if artist.is_empty() {
+        return .Some(title)
+    }
+    if title.is_empty() {
+        return .Some(artist)
+    }
+    .Some("$artist — $title")
+}
