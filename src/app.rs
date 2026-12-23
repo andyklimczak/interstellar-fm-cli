@@ -105,7 +105,6 @@ pub struct App {
     pub playback: String,
     pub audio_level: Option<crate::player::AudioMeter>,
     pub metadata: String,
-    pub paused: bool,
     pub dirty: bool,
     last_g: Option<Instant>,
 }
@@ -138,7 +137,6 @@ impl App {
             playback: "IDLE".into(),
             audio_level: None,
             metadata: String::new(),
-            paused: false,
             dirty: false,
             last_g: None,
         }

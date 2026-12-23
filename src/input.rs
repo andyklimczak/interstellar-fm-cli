@@ -70,7 +70,7 @@ fn specs() -> Vec<Spec> {
         ),
         (
             "pause",
-            "Play / pause",
+            "Pause / go live",
             &["p", "space"][..],
             Char('p'),
             plain,

@@ -80,10 +80,12 @@ mpv runs audio-only, isolated from your personal mpv config/scripts. The app own
 player processes and private sockets. A new session replaces the previous station;
 quitting stops playback. There is no background daemon or autoplay on launch.
 
-`p`/Space pauses/resumes, `s` stops and disconnects, and `m` toggles mute without losing
-the volume setting. Live-stream pause is not DVR: resume behavior depends on the stream
-and mpv. The player shows available ICY titles and reads track titles and artists
-from Kast’s `com.kast.nowplaying` tags in direct HLS media playlists, refreshing them
+`p`/Space disconnects the current station and shows it as paused. Press it again to
+reconnect to the live stream without playing the old buffer or recording another play
+in history. The station may still have its normal live latency. `s` stops and disconnects,
+and `m` toggles mute without losing the volume setting. The player shows available ICY
+titles and reads track titles and artists from Kast’s `com.kast.nowplaying` tags in direct
+HLS media playlists, refreshing them
 while the station plays. If Kast also publishes `#EXT-X-KAST-STATION-NAME`, Now Playing
 shows that name instead of the hostname for an unnamed custom favorite. A name you
 enter when adding the favorite takes precedence. No separate Kast API is used.

@@ -71,7 +71,7 @@ Run without installing: `cargo run --release`.
 | Edit search or local filter | `/` |
 | Cycle sort / reverse order / refresh Search | `o` / `O` / `r` |
 | Play selected station | `Enter` |
-| Pause / resume; stop | `p` or `Space`; `s` to stop |
+| Pause / go live; stop | `p` or `Space`; `s` to stop |
 | Volume up / down | `+` / `-` or `v` / `V` (`=` also raises volume) |
 | Toggle mute | `m` |
 | Toggle favorite; remove from Saved with confirmation | `f`; `d` to remove |

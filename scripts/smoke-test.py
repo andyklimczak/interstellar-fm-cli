@@ -74,9 +74,14 @@ def main():
 
             set_hls_title(0, "TrackAlpha")
 
+        live_requested = threading.Event()
+
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
-                entry = streams.get(urlsplit(self.path).path)
+                path = urlsplit(self.path).path
+                if path == "/live.wav":
+                    live_requested.set()
+                entry = streams.get(path)
                 if entry is None:
                     self.send_error(404)
                     return
@@ -128,9 +133,12 @@ def main():
             except (FileNotFoundError, json.JSONDecodeError):
                 return {}
 
+        def latest_player_pid():
+            return (root / "player-pids").read_text().splitlines()[-1]
+
         def player_property(name):
             try:
-                player_pid = (root / "player-pids").read_text().splitlines()[-1]
+                player_pid = latest_player_pid()
                 command = Path(f"/proc/{player_pid}/cmdline").read_bytes().decode().split("\0")
                 ipc = next(arg.split("=", 1)[1] for arg in command if arg.startswith("--input-ipc-server="))
                 with socket.socket(socket.AF_UNIX) as client:
@@ -166,11 +174,18 @@ def main():
             quiet, loud = ("⣀", "⣿") if args.meter_mode == "bands" else ("▂", "█")
             wait_for(lambda: quiet.encode() in transcript, "quiet tone registers on the audio meter")
             wait_for(lambda: loud.encode() in transcript, "loud tone fills the audio meter")
+            first_player = latest_player_pid()
             send("p")
-            wait_for(lambda: player_property("pause") is True, "pause")
             wait_for(lambda: "Ⅱ".encode() in transcript, "pause indicator")
-            send("p")
-            wait_for(lambda: player_property("pause") is False, "resume")
+            wait_for(lambda: not Path(f"/proc/{first_player}").exists(), "pause disconnects mpv")
+            assert latest_player_pid() == first_player, "pause should not start another player"
+            live_requested.clear()
+            send(" ")
+            wait_for(live_requested.is_set, "resume makes a new stream request")
+            wait_for(
+                lambda: latest_player_pid() != first_player and player_property("time-pos") is not None,
+                "a fresh mpv session plays the stream",
+            )
             send("+")
             wait_for(lambda: player_property("volume") == 75, "volume")
             send("m")
@@ -235,7 +250,7 @@ def main():
                 except ProcessLookupError:
                     continue
                 raise AssertionError(f"Owned mpv child still running: {player_pid}")
-            print("PASS: TUI input, custom stream playback, history, removal/cancel, multi-entry PLS import, persistence, and child cleanup")
+            print("PASS: TUI input, custom stream playback, pause/go-live, history, removal/cancel, multi-entry PLS import, persistence, and child cleanup")
         finally:
             if not exited:
                 with contextlib.suppress(ProcessLookupError):

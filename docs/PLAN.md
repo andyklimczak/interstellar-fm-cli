@@ -95,7 +95,7 @@ These are inspired by SubTUI, with a few radio-specific additions. Bindings appl
 | Toggle favorite for selected station | `f` |
 | Add a stream URL or `.pls` playlist to favorites | `a` |
 | Remove selected favorite (Saved section only) | `d` |
-| Play / pause current station | `p` or Space |
+| Pause / go live on current station | `p` or Space |
 | Stop and disconnect current stream | `s` |
 | Volume up / down, in 5% steps | `v` / `V`, `+` / `-` |
 | Toggle mute | `m` |
@@ -242,9 +242,9 @@ Country, language, and tag filters plus paginated discovery are a follow-up, not
 - Use a private per-instance runtime directory/socket; avoid a shared predictable socket and never use broad `pkill` cleanup.
 - Pass arguments without a shell; send URLs through JSON IPC. Validate stream URL schemes and bound playlist handling so untrusted directory entries cannot open local files or arbitrary protocols. Manually imported `.pls` files are resolved by the application into validated stream URLs; playback must not implicitly enqueue all playlist entries.
 - Correlate IPC responses by request ID and consume asynchronous property/events independently.
-- Observe load/end/error, pause, buffering, volume, and metadata changes. A successful IPC load command alone does not mean audio is playing.
+- Observe load/end/error, buffering, volume, and metadata changes. A successful IPC load command alone does not mean audio is playing.
 - Support play/replace, pause/resume, actual stop/disconnect, volume, and mute. Clamp volume to 0–100% and retain the pre-mute volume.
-- Live-stream pause is best-effort buffering, not DVR. Resuming may reconnect to the live edge depending on the stream/backend.
+- Pause disconnects and discards buffered audio. Resume starts a fresh connection at the station's normal live latency.
 - On connection loss, attempt a small bounded reconnect sequence while showing status; allow stop or station changes to cancel it.
 - If mpv exits unexpectedly, report the failure and allow the next explicit play to start a new child.
 - On quit, request graceful shutdown, then kill/reap only the owned child if needed, and remove its runtime files. No detached background playback in the MVP.

@@ -36,7 +36,6 @@ pub enum AudioMeter {
 #[derive(Debug)]
 pub enum PlayerEvent {
     Started,
-    Paused(bool),
     Buffering(bool),
     StationName(Option<String>),
     Metadata(String),
@@ -45,7 +44,6 @@ pub enum PlayerEvent {
 }
 #[derive(Debug)]
 pub enum Control {
-    Pause,
     Volume(u8),
     Mute(bool),
     Quit,
@@ -72,10 +70,8 @@ impl Player {
         options: PlaybackOptions,
         events: mpsc::Sender<(u64, PlayerEvent)>,
     ) {
-        // A fresh child per station isolates late mpv events from a replacement stream.
-        if let Some(task) = self.task.take() {
-            task.abort();
-        }
+        // A fresh child isolates late mpv events and discards any previous stream buffer.
+        self.stop();
         let (tx, rx) = mpsc::channel(32);
         self.commands = Some(tx);
         self.task = Some(tokio::spawn(async move {
@@ -210,15 +206,9 @@ async fn session(
 ) -> Result<()> {
     let stream_url = crate::playlist::stream_url(url)?;
     let mut session = Session::open(path, options.meter == Some(MeterMode::Bands)).await?;
-    for (i, property) in [
-        "pause",
-        "paused-for-cache",
-        "metadata",
-        "media-title",
-        "file-format",
-    ]
-    .iter()
-    .enumerate()
+    for (i, property) in ["paused-for-cache", "metadata", "media-title", "file-format"]
+        .iter()
+        .enumerate()
     {
         session
             .command(json!(["observe_property", i + 1, property]))
@@ -245,7 +235,6 @@ async fn session(
     let hls_updates = crate::hls::metadata(client, stream_url);
     tokio::pin!(hls_updates);
     let mut started = false;
-    let mut paused = false;
     let mut buffering = false;
     let mut meter_enabled = false;
     let mut meter_request = None;
@@ -259,7 +248,6 @@ async fn session(
         tokio::select! {
             command = commands.recv() => {
                 match command {
-                    Some(Control::Pause) => { session.command(json!(["cycle", "pause"])).await?; }
                     Some(Control::Volume(value)) => { session.command(json!(["set_property", "volume", value])).await?; }
                     Some(Control::Mute(value)) => { session.command(json!(["set_property", "mute", value])).await?; }
                     Some(Control::Quit) | None => {
@@ -281,7 +269,7 @@ async fn session(
                 }
                 if request_id.is_some() && request_id == meter_request {
                     meter_request = None;
-                    if !paused && !buffering {
+                    if !buffering {
                         // Meter telemetry is optional and must never delay playback/control events.
                         let level = audio_level(&value).map(AudioMeter::Loudness);
                         let _ = events.try_send((generation, PlayerEvent::AudioLevel(level)));
@@ -299,13 +287,11 @@ async fn session(
                     _ => None,
                 };
                 if let Some(event) = event {
-                    match event {
-                        PlayerEvent::Paused(value) => paused = value,
-                        PlayerEvent::Buffering(value) => buffering = value,
-                        _ => {}
-                    }
-                    if paused || buffering {
-                        latest_bands = None;
+                    if let PlayerEvent::Buffering(value) = event {
+                        buffering = value;
+                        if buffering {
+                            latest_bands = None;
+                        }
                     }
                     let _ = events.send((generation, event)).await;
                 }
@@ -320,11 +306,11 @@ async fn session(
                     }
                 }
             }
-            // Drain the analyzer pipe even while paused/connecting, so it can't block mpv.
+            // Drain the analyzer pipe even while buffering/connecting, so it can't block mpv.
             line = async { session.band_output.as_mut().unwrap().next_line().await }, if session.band_output.is_some() => {
                 match line {
                     Ok(Some(line)) => {
-                        if let Some(bands) = band_frame.push(&line) && started && !paused && !buffering {
+                        if let Some(bands) = band_frame.push(&line) && started && !buffering {
                             latest_bands = Some(bands);
                         }
                     }
@@ -335,7 +321,7 @@ async fn session(
                     }
                 }
             }
-            _ = meter_tick.tick(), if meter_enabled && started && !paused && !buffering && meter_request.is_none() => {
+            _ = meter_tick.tick(), if meter_enabled && started && !buffering && meter_request.is_none() => {
                 match options.meter {
                     Some(MeterMode::Bands) => {
                         if let Some(bands) = latest_bands.take() {
@@ -413,7 +399,6 @@ impl PlaybackMetadata {
     fn property_event(&mut self, value: &Value) -> Option<PlayerEvent> {
         let data = &value["data"];
         match value["name"].as_str()? {
-            "pause" => return data.as_bool().map(PlayerEvent::Paused),
             "paused-for-cache" => return data.as_bool().map(PlayerEvent::Buffering),
             "file-format" => self.is_hls = data.as_str() == Some("hls"),
             "media-title" => self.media_title = clean_title(data),
@@ -457,11 +442,11 @@ fn clean_title(value: &Value) -> Option<String> {
 mod tests {
     use super::*;
     #[test]
-    fn reads_metadata_and_pause_events() {
+    fn reads_metadata_and_buffering_events() {
         let mut metadata = PlaybackMetadata::default();
         assert!(matches!(
-            metadata.property_event(&json!({"name":"pause", "data":true})),
-            Some(PlayerEvent::Paused(true))
+            metadata.property_event(&json!({"name":"paused-for-cache", "data":true})),
+            Some(PlayerEvent::Buffering(true))
         ));
         metadata.property_event(&json!({"name":"metadata", "data":{"icy-title":"Artist — Track"}}));
         metadata.property_event(&json!({"name":"media-title", "data":"Radio"}));

@@ -124,37 +124,26 @@ impl Engine {
                 }));
             }
             Effect::Play(station) => {
-                if app.current.as_ref().is_some_and(|s| s.id == station.id)
-                    && app.paused
-                    && self.recorded
+                // Selecting the paused station resumes it without recording another play.
+                if app.playback != "PAUSED"
+                    || !app.current.as_ref().is_some_and(|s| s.id == station.id)
                 {
-                    self.player.control(Control::Pause);
-                    return false;
-                }
-                self.cancel_retry();
-                self.recorded = false;
-                self.retries = 0;
-                app.current = Some(*station);
-                self.start(app);
-            }
-            Effect::Stop => {
-                self.cancel_retry();
-                self.generation += 1;
-                self.player.stop();
-                app.playback = "STOPPED".into();
-                app.audio_level = None;
-                app.paused = false;
-                app.stream_station_name = None;
-                app.metadata.clear();
-            }
-            Effect::Pause => {
-                if app.current.is_some() && matches!(app.playback.as_str(), "STOPPED" | "ERROR") {
-                    self.cancel_retry();
                     self.recorded = false;
-                    self.retries = 0;
-                    self.start(app);
-                } else {
-                    self.player.control(Control::Pause);
+                    app.current = Some(*station);
+                }
+                self.restart(app);
+            }
+            Effect::Stop => self.disconnect(app, "STOPPED"),
+            Effect::Pause => {
+                if app.current.is_some() {
+                    match app.playback.as_str() {
+                        "PAUSED" => self.restart(app),
+                        "STOPPED" | "ERROR" => {
+                            self.recorded = false;
+                            self.restart(app);
+                        }
+                        _ => self.disconnect(app, "PAUSED"),
+                    }
                 }
             }
             Effect::Volume(volume) => self.player.control(Control::Volume(volume)),
@@ -168,13 +157,26 @@ impl Engine {
             task.abort();
         }
     }
+    fn disconnect(&mut self, app: &mut App, state: &str) {
+        self.cancel_retry();
+        self.generation += 1;
+        self.player.stop();
+        app.playback = state.into();
+        app.audio_level = None;
+        app.stream_station_name = None;
+        app.metadata.clear();
+    }
+    fn restart(&mut self, app: &mut App) {
+        self.cancel_retry();
+        self.retries = 0;
+        self.start(app);
+    }
     fn start(&mut self, app: &mut App) {
         self.attempt_started = false;
         if let Some(station) = &app.current {
             self.generation += 1;
             app.playback = "CONNECTING".into();
             app.audio_level = None;
-            app.paused = false;
             app.stream_station_name = None;
             app.metadata.clear();
             self.player.play(
@@ -202,7 +204,6 @@ impl Engine {
             PlayerEvent::Started => {
                 self.attempt_started = true;
                 app.playback = "PLAYING".into();
-                app.paused = false;
                 if !self.recorded {
                     self.recorded = true;
                     if let Some(station) = app.current.clone() {
@@ -219,17 +220,8 @@ impl Engine {
                     }
                 }
             }
-            PlayerEvent::Paused(paused) => {
-                app.paused = paused;
-                if self.attempt_started {
-                    app.playback = if paused { "PAUSED" } else { "PLAYING" }.into();
-                    if paused {
-                        app.audio_level = None;
-                    }
-                }
-            }
             PlayerEvent::Buffering(buffering) => {
-                if self.attempt_started && !app.paused {
+                if self.attempt_started {
                     app.playback = if buffering { "BUFFERING" } else { "PLAYING" }.into();
                     if buffering {
                         app.audio_level = None;
@@ -254,7 +246,6 @@ impl Engine {
             PlayerEvent::Failed(error) => {
                 app.audio_level = None;
                 app.message = model::clean(&error);
-                app.paused = false;
                 if self.retries < 2 && !error.contains("Cannot start mpv") {
                     self.retries += 1;
                     app.playback = format!("RECONNECTING {}/2", self.retries);
